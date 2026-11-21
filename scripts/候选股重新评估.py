@@ -19,7 +19,9 @@ FEISHU_BOT_URL = "https://open.feishu.cn/open-apis/bot/v2/hook/fbfd7f01-878c-4ec
 FEISHU_SECRET = "9vXyEvLigZ70Ynw1YeUtI"
 
 # 候选股列表（从监控脚本读取）
-WATCHLIST_CODES = ['002475', '300552', '600552', '300613', '603876', '300623', '002407', '603379', '515790']
+WATCHLIST_CODES = ['002475', '300552', '600552', '300613', '603876', '300623', '002407', '603379', '515790',
+                   # 2026-11-19 老大指示加入：600619 海立股份（11/19 涨停，量比2.90 换手14.3%）
+                   '600619']
 
 def get_realtime(codes):
     """获取实时价格"""
@@ -238,8 +240,8 @@ def main():
         # 需要通知时由灵爪在当前会话汇总。
         print("\nℹ️  已跳过飞书推送（2026-11-09 起只落盘，不刷屏）")
         
-        # 保存结果到文件
-        save_path = f"/home/YDL/.openclaw/workspace/a_stock_plan/daily/{datetime.now().strftime('%Y-%m-%d')}/候选股评估_{datetime.now().strftime('%Y%m%d_%H%M')}.json"
+        # 保存结果到文件（覆盖写入，只保留最新一份）
+        save_path = f"/home/YDL/.openclaw/workspace/a_stock_plan/daily/{datetime.now().strftime('%Y-%m-%d')}/候选股评估_{datetime.now().strftime('%Y%m%d')}.json"
         os.makedirs(os.path.dirname(save_path), exist_ok=True)
         with open(save_path, 'w') as f:
             json.dump(results, f, ensure_ascii=False, indent=2)

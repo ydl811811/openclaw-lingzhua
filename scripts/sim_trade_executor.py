@@ -32,6 +32,7 @@ import hashlib
 import hmac
 import base64
 import urllib.request
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -55,14 +56,33 @@ MIN_FEE = 5.0
 STAMP_TAX = 0.0005      # 卖出印花税 万5
 
 
+MAX_LOG_BYTES = 2 * 1024 * 1024      # 运行日志轮转阈值 2MB
+
+
 def log(msg):
+    """写运行日志。2026-11-20 改造：加大小轮转。
+
+    15 秒轮询下每天可产生 4000+ 行噪音，不轮转会无限增长。
+    """
     line = f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
     print(line)
     try:
-        with open(f"{WORKSPACE}/logs/sim_executor.log", "a", encoding="utf-8") as f:
+        lp = Path(f"{WORKSPACE}/logs/sim_executor.log")
+        if lp.exists() and lp.stat().st_size > MAX_LOG_BYTES:
+            old = lp.with_suffix(".log.1")
+            if old.exists():
+                old.unlink()
+            lp.replace(old)
+        with lp.open("a", encoding="utf-8") as f:
             f.write(line + "\n")
     except Exception:
         pass
+
+
+def log_quiet(msg):
+    """仅在 SIM_VERBOSE=1 时记录。用于 15 秒轮询级别的高频噪音。"""
+    if os.environ.get("SIM_VERBOSE") == "1":
+        log(msg)
 
 
 def market_prefix(code):
@@ -70,23 +90,63 @@ def market_prefix(code):
 
 
 def fetch_quotes(codes):
-    """拉实时行情，返回 {code: {price, pct}}"""
+    """拉实时行情，返回 {code: {price, pct, low, high, prev_close}}
+
+    2026-11-20 改造：优先本地直连腾讯 qt.gtimg.cn（实测 0.15s），
+    SSH 到龙爪作为兜底。本地直连避免 15 秒轮询时被 SSH 往返拖慢，
+    且能拿到「当日最低价 high/low」——止损判定必须用当日最低，
+    否则盘中跌破止损位会在采样空窗期漏掉。
+    """
     if not codes:
         return {}
-    args = SSH + [f"/usr/bin/python3.12 {QUOTE_SCRIPT} realtime " + " ".join(market_prefix(c) for c in codes)]
-    try:
-        out = subprocess.run(args, capture_output=True, text=True, timeout=25).stdout
-    except Exception as e:
-        log(f"行情拉取失败: {e}")
-        return {}
     quotes = {}
-    for line in out.splitlines():
-        parts = line.split()
-        if len(parts) >= 4 and parts[1].isdigit():
-            try:
-                quotes[parts[1]] = {"price": float(parts[2]), "pct": float(parts[3].replace("%", ""))}
-            except ValueError:
+    # ---- 路径 A：本地直连腾讯 ----
+    try:
+        q = ",".join(market_prefix(c) for c in codes)
+        req = urllib.request.Request(
+            "https://qt.gtimg.cn/q=" + q,
+            headers={"User-Agent": "Mozilla/5.0"})
+        raw = urllib.request.urlopen(req, timeout=8).read().decode("gbk", errors="replace")
+        for line in raw.strip().split("\n"):
+            m = re.search(r'v_(\w+)="([^"]+)"', line)
+            if not m:
                 continue
+            code_raw, parts = m.group(1), m.group(2).split("~")
+            if len(parts) < 40:
+                continue
+            code = code_raw[2:]
+            try:
+                quotes[code] = {
+                    "price": float(parts[3]),
+                    "pct": float(parts[32]),
+                    "prev_close": float(parts[4]),
+                    "high": float(parts[33]),
+                    "low": float(parts[34]),
+                    "open": float(parts[5]),
+                    "quote_time": parts[30],
+                }
+            except (ValueError, IndexError):
+                continue
+    except Exception as e:
+        log(f"本地行情拉取失败，转 SSH 兜底: {e}")
+
+    # ---- 路径 B：SSH 到龙爪兜底（补齐缺失代码） ----
+    missing = [c for c in codes if c not in quotes]
+    if missing:
+        args = SSH + [f"/usr/bin/python3.12 {QUOTE_SCRIPT} realtime "
+                      + " ".join(market_prefix(c) for c in missing)]
+        try:
+            out = subprocess.run(args, capture_output=True, text=True, timeout=25).stdout
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 4 and parts[1].isdigit():
+                    try:
+                        quotes[parts[1]] = {"price": float(parts[2]),
+                                            "pct": float(parts[3].replace("%", ""))}
+                    except ValueError:
+                        continue
+        except Exception as e:
+            log(f"SSH 行情兜底失败: {e}")
     return quotes
 
 
@@ -158,12 +218,18 @@ def save_positions(d):
 
 
 def write_trade_log(entry_md, date_str):
+    """写交易日志。2026-11-20 改造：标题在此统一生成。
+
+    原实现由调用方预置标题，调用方无法判断本轮是否有真实事件，
+    空事件也写节。现在调用方只在有事件时调用本函数。
+    """
     p = TRADE_LOG_DIR / f"trade_log_{date_str}.md"
+    header = f"\n---\n\n## 🤖 自动执行 {datetime.now().strftime('%H:%M:%S')}\n\n"
     if p.exists():
         with p.open("a", encoding="utf-8") as f:
-            f.write(entry_md)
+            f.write(header + entry_md)
     else:
-        p.write_text(f"# 🎯 模拟盘交易日志 — {date_str}\n" + entry_md, encoding="utf-8")
+        p.write_text(f"# 🎯 模拟盘交易日志 — {date_str}\n" + header + entry_md, encoding="utf-8")
 
 
 def reconcile():
@@ -196,6 +262,27 @@ def reconcile():
 
 
 def execute():
+    # 2026-11-20：常驻 watcher(15s) 与 timer(09:30/13:30/15:05) 会并发进入 execute()，
+    # 可能双写账本 / 双买同一指令。加进程间排他锁：抢不到锁就跳过本轮。
+    import fcntl
+    guard_path = "/tmp/sim_trade_executor.exec.lock"
+    guard_fd = open(guard_path, "w")
+    try:
+        fcntl.flock(guard_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (IOError, OSError):
+        guard_fd.close()
+        return 0
+    try:
+        return _execute_inner()
+    finally:
+        try:
+            fcntl.flock(guard_fd.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        guard_fd.close()
+
+
+def _execute_inner():
     d = load_positions(POSITIONS, None)
     if not d:
         log("账本不存在，退出")
@@ -231,7 +318,7 @@ def execute():
                 pass
         pending.append(x)
     if not pending:
-        log("无待执行指令（仍执行自动止损/止盈检查）")
+        log_quiet("无待执行指令（仍执行自动止损/止盈检查）")
 
     # 需要行情的标的：显式指令涉及的 + 所有有止损/止盈的持仓
     codes_needed = set()
@@ -258,40 +345,56 @@ def execute():
         log(f"行情快照: {quotes}")
 
     date_str = datetime.now().strftime("%Y-%m-%d")
-    md = f"\n---\n\n## 🤖 自动执行 {datetime.now().strftime('%H:%M:%S')}\n\n"
+    # 2026-11-20 修复：md 只承载真实事件内容，标题交给 write_trade_log 生成。
+    # 原实现 md 预置标题后用 md.strip() != 同一模板判断是否有事件——
+    # 该守卫恒真（strip 口径不一致，且两次 datetime.now() 跨秒），
+    # 导致 15 秒轮询每轮都写一个空小节，单日 1067 节 / 40KB。
+    md = ""
     notify = []
 
     # 自动止损检查（风控优先于显式指令）
+    # 2026-11-20 修复：原逻辑只看「现价」，盘中跌破止损位后若采样未落在跌破瞬间
+    # （或常驻监控没跑、只剩 09:30/13:30/15:05 三次采样），止损会漏掉。
+    # 现改为用「当日最低价」判定：只要当天触及过止损位，即视为已破位必须执行。
     for p in list(d["positions"]):
         sl = p.get("stop_loss")
         if not sl:
             continue
-        px = quotes.get(p["code"], {}).get("price")
+        q = quotes.get(p["code"], {})
+        px = q.get("price")
         if px is None:
             continue
-        if px <= sl:
+        day_low = q.get("low")
+        # 判定价：当日最低（缺失则退回现价）
+        hit_px = day_low if day_low is not None else px
+        hit_basis = "当日最低" if day_low is not None else "现价"
+        if hit_px <= sl:
+            # 成交价按现价计（实际能卖到的价），但触发依据是当日最低
             fee = calc_fees(p["shares"] * px, "sell")
             gross = (px - p["cost"]) * p["shares"]
-            log(f"🔴 自动止损触发: {p['code']} {p['name']} 现价 {px} <= 止损 {sl}")
-            d["positions"] = [q for q in d["positions"] if q["code"] != p["code"]]
+            log(f"🔴 自动止损触发: {p['code']} {p['name']} {hit_basis} {hit_px} <= 止损 {sl}"
+                f"（成交按现价 {px}）")
+            d["positions"] = [q2 for q2 in d["positions"] if q2["code"] != p["code"]]
             d.setdefault("realized_pnl", 0.0)
             d["realized_pnl"] = round(d["realized_pnl"] + gross, 2)
             d["fees"] = round(d.get("fees", 0.0) + fee, 2)
             d["cash"] = round(d["cash"] + p["shares"] * px - fee, 2)
             d.setdefault("auto_stop_log", []).append({
-                "code": p["code"], "name": p["name"], "price": px, "stop_loss": sl,
+                "code": p["code"], "name": p["name"], "price": px,
+                "trigger_price": hit_px, "trigger_basis": hit_basis,
+                "stop_loss": sl,
                 "shares": p["shares"], "gross_pnl": round(gross, 2), "fee": fee,
                 "at": datetime.now().isoformat()
             })
             # 剩余持仓按实时价重估（不用残留 close 字段，那是旧快照）
             tv0 = 0.0
-            for q in d["positions"]:
-                qpx = quotes.get(q["code"], {}).get("price") or q["close"]
-                q["close"] = qpx
-                q["market_value"] = round(q["shares"] * qpx, 2)
-                if q.get("cost"):
-                    q["pnl_pct"] = round((qpx - q["cost"]) / q["cost"] * 100, 2)
-                tv0 += q["shares"] * qpx
+            for q2 in d["positions"]:
+                qpx = quotes.get(q2["code"], {}).get("price") or q2["close"]
+                q2["close"] = qpx
+                q2["market_value"] = round(q2["shares"] * qpx, 2)
+                if q2.get("cost"):
+                    q2["pnl_pct"] = round((qpx - q2["cost"]) / q2["cost"] * 100, 2)
+                tv0 += q2["shares"] * qpx
             d["total_asset"] = round(d["cash"] + tv0, 2)
             d["total_return_pct"] = round((d["total_asset"] / d["capital"] - 1) * 100, 2)
             d["as_of"] = datetime.now().isoformat()
@@ -299,21 +402,28 @@ def execute():
             d["pending_orders"] = [o for o in d.get("pending_orders", []) if o.get("code") != p["code"]]
             # risk_flags 随持仓变化重建，避免残留过期描述
             d["risk_flags"] = []
-            for q in d["positions"]:
-                qsl = q.get("stop_loss")
-                if qsl and quotes.get(q["code"], {}).get("price"):
-                    gap = quotes[q["code"]]["price"] - qsl
+            for q2 in d["positions"]:
+                qsl = q2.get("stop_loss")
+                qq = quotes.get(q2["code"], {})
+                if qsl and qq.get("price"):
+                    gap = qq["price"] - qsl
+                    # 安全垫用「当日最低」算，比现价更保守（反映今天最坏情况）
+                    worst = qq.get("low") if qq.get("low") is not None else qq["price"]
+                    worst_gap = worst - qsl
                     d["risk_flags"].append(
-                        f"{q['code']} {q['name']} 现价 {quotes[q['code']]['price']}，止损 {qsl}，"
-                        f"安全垫 {gap:.3f}（{gap / qsl * 100:+.2f}%）")
+                        f"{q2['code']} {q2['name']} 现价 {qq['price']}，止损 {qsl}，"
+                        f"安全垫 {gap:.3f}（{gap / qsl * 100:+.2f}%）；"
+                        f"当日最低 {worst}，距止损 {worst_gap:.3f}（{worst_gap / qsl * 100:+.2f}%）")
             pos_ratio = (tv0 / d["total_asset"] * 100) if d["total_asset"] else 0
             d["risk_flags"].append(
                 f"仓位 {pos_ratio:.2f}%（{len(d['positions'])} 只），现金 {d['cash']:,.2f}")
             md += (f"### 🔴 自动止损 {p['code']} {p['name']}\n"
-                   f"- 现价 ¥{px:.2f} <= 止损 ¥{sl}\n- 数量 {p['shares']}股\n"
+                   f"- 触发依据 {hit_basis} ¥{hit_px:.3f} <= 止损 ¥{sl}\n"
+                   f"- 成交价 ¥{px:.3f}\n- 数量 {p['shares']}股\n"
                    f"- 金额 ¥{p['shares']*px:,.2f}\n- 手续费 ¥{fee:.2f}\n"
                    f"- 盈亏 ¥{gross-fee:+,.2f} ({(px/p['cost']-1)*100:+.2f}%)\n\n")
-            notify.append(f"🔴 自动止损 {p['code']} {p['name']} {p['shares']}股 @¥{px:.2f}｜盈亏 ¥{gross-fee:+,.0f}（止损位¥{sl}）")
+            notify.append(f"🔴 自动止损 {p['code']} {p['name']} {p['shares']}股 @¥{px:.3f}"
+                          f"｜盈亏 ¥{gross-fee:+,.0f}（{hit_basis} {hit_px} ≤ 止损位 {sl}）")
 
     for x in pending:
         # 未到执行时间（not_before）则跳过
@@ -444,7 +554,8 @@ def execute():
 
     save_positions(d)
     Path(DIRECTIVES).write_text(json.dumps(dirs, ensure_ascii=False, indent=2), encoding="utf-8")
-    if md.strip() != f"\n---\n\n## 🤖 自动执行 {datetime.now().strftime('%H:%M:%S')}\n\n":
+    # 只在真正有成交 / 止损事件时写 trade_log（纯事件流）
+    if md.strip():
         write_trade_log(md, date_str)
 
     errs = reconcile()
@@ -454,7 +565,9 @@ def execute():
     if notify:
         notify.append(f"💰 总资产 ¥{d['total_asset']:,.2f}｜收益率 {d['total_return_pct']:+.2f}%｜现金 ¥{d['cash']:,.2f}")
         send_feishu("🤖 模拟盘自动执行", notify)
-    log(f"执行完成，交易通知 {len(notify)} 条")
+    log_quiet(f"执行完成，交易通知 {len(notify)} 条")
+    if notify:
+        log(f"✅ 执行完成，产生 {len(notify)} 条交易通知")
     return len(notify)
 
 
@@ -471,11 +584,17 @@ def watch_loop(interval=15):
     lock_fd.write(str(os.getpid()))
     lock_fd.flush()
     log(f"常驻监控启动 PID {os.getpid()}，扫描间隔 {interval}s")
+    last_heartbeat = time.time()
     while True:
         try:
             execute()
         except Exception as e:
             log(f"watch 轮询异常: {e}")
+        # 心跳：每 10 分钟一条，证明常驻进程活着（只进运行日志，不写 trade_log）
+        now_t = time.time()
+        if now_t - last_heartbeat >= 600:
+            last_heartbeat = now_t
+            log(f"💓 常驻监控心跳（{interval}s 轮询中）")
         time.sleep(interval)
 
 

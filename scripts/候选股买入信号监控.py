@@ -25,6 +25,9 @@ VOLUME_FILE = "/tmp/watchlist_volume.json"
 # 是「模拟盘真正可执行」的口径，与 WATCHLIST 的技术扫描区不同，二者并存。
 # 2026-10-28：监控改用模拟盘口径判定，避免推送「已进技术区但模拟盘不能买」的噪声信号。
 SIM_ORDERS_FILE = "/home/YDL/.openclaw/workspace/a_stock_plan/simulated/positions.json"
+# 2026-11-19 新增：财务核验结论缓存（由复盘/风控批次写入）。
+# no_earnings_bomb 门槛此前恒返回 None，导致 603379 条件单永远不可能成交。
+FINANCE_CHECK_FILE = "/home/YDL/.openclaw/workspace/a_stock_plan/daily/latest_finance_check.json"
 
 TENCENT_MULTIDAY_URL = "https://web.ifzq.gtimg.cn/appstock/app/day/query?code={code}&date={date}"
 # 同时点量比缓存（TTL 秒），避免每 30 秒都拉多日分时
@@ -214,6 +217,24 @@ def load_sim_orders():
             continue
         out[o['code']] = o
     return out
+
+
+def load_finance_check(code):
+    """读取财务核验结论缓存（复盘/风控批次写入）
+
+    2026-11-19 新增。返回 dict 或 None：
+      {"code": "603379", "has_bomb": False, "detail": "Q3 营收 +20.16%、归母 +2.39%"}
+    """
+    try:
+        with open(FINANCE_CHECK_FILE, 'r', encoding='utf-8') as f:
+            d = json.load(f)
+    except Exception:
+        return None
+    items = d.get('checks', d if isinstance(d, list) else [])
+    for it in items:
+        if isinstance(it, dict) and str(it.get('code')) == str(code):
+            return it
+    return None
 
 
 def load_held_codes():
@@ -485,8 +506,16 @@ def evaluate_gate(gate, code, price, day_low):
     gtype = gate.get('type')
     if gtype == 'price':
         lo, hi = gate.get('low'), gate.get('high')
-        ok = (lo <= price <= hi) or (day_low is not None and day_low <= hi)
-        return ok, f"价格 {price}（当日最低 {day_low}）{'已' if ok else '未'}进入 {lo}-{hi}"
+        # 2026-11-19 修复：原判定 `or (day_low <= hi)` 缺下界，导致价格跌破区间下沿
+        # （如现价 46.35 对区间 48.50-49.50）也算「回踩成立」——把接飞刀误判成买点。
+        # 正确语义：现价在区间内，或当日最低落在区间内（盘中回踩过）。
+        in_range = lo <= price <= hi
+        touched = day_low is not None and lo <= day_low <= hi
+        ok = in_range or touched
+        return ok, (f"价格 {price}（当日最低 {day_low}）"
+                    f"{'已' if ok else '未'}进入 {lo}-{hi}"
+                    f"{'（现价在区间内）' if in_range else ''}"
+                    f"{'（当日最低触及区间）' if (touched and not in_range) else ''}")
     if gtype == 'volume_contract':
         thr = gate.get('threshold', 0.8)
         ratio, detail = get_same_time_volume_ratio(code)
@@ -513,8 +542,14 @@ def evaluate_gate(gate, code, price, day_low):
         detail = "、".join(f"{c} {v:+.2f}%" for c, v in drops.items())
         return ok, f"指数门槛：{detail}｜要求跌幅<{max_drop}% → {'成立' if ok else '不成立'}"
     if gtype == 'no_earnings_bomb':
-        # 财报维度由风控/复盘批次核验，监控脚本不做财务请求（避免高频拉财报接口）
-        return None, "无业绩雷维度由财报批次核验，监控脚本不重复拉取"
+        # 2026-11-19 修复：此前恒返回 None，导致 603379 条件单永远不可能成交
+        # （all_ok 要求每个 gate 都 True）。现读取复盘/风控批次写入的财务核验结论缓存。
+        fin = load_finance_check(code)
+        if fin is None:
+            return None, "无业绩雷维度：财务核验结论缺失（等待复盘批次写入）"
+        if fin.get('has_bomb'):
+            return False, (f"无业绩雷：不成立 — {fin.get('detail', '财务核验未通过')}")
+        return True, f"无业绩雷：成立 — {fin.get('detail', '财务核验通过')}"
     if gtype == 'trend_gate':
         # 2026-11-09 新增：条件单可显式声明趋势门槛，避免「价格进区间+缩量」
         # 在下跌通道里被当作买点（接飞刀）。规则与 check_trend_gate 一致。
@@ -544,6 +579,10 @@ WATCHLIST = {
     # 2026-11-09 新增：光伏ETF（华泰柏瑞中证光伏产业）
     # 区间锚定 MA20 与30日区间，不随现价漂移；趋势门槛由条件单 gates 显式声明
     '515790': {'name': '光伏ETF华', 'buy_low': 0.7095, 'buy_high': 0.7395, 'stop': 0.674, 'target_low': 0.78, 'target_high': 0.825, 'note': 'MA20=0.718 斜率-5.3% 待确认反转'},
+    # 2026-11-19 老大指示加入：600619 海立股份
+    # 11/19 涨停收 15.07，量比2.90 换手14.3%；但现价远高于算法买入区间(12.87-13.26)，
+    # 属追高位置 —— 仅作观察候选，不下条件买单，等回落进区间再议。
+    '600619': {'name': '海立股份', 'buy_low': 12.87, 'buy_high': 13.26, 'stop': 12.23, 'target_low': 13.92, 'target_high': 15.37, 'note': '11/19涨停15.07 追高观察中，未站上买入区间'},
 }
 
 # ============ 已移除个股持仓监控 ============
@@ -738,6 +777,12 @@ def check_watchlist():
             # 模拟盘口径的当日最低价（新浪实时接口未提供，用分时补齐）
             if day_low is None:
                 day_low = get_day_low(code)
+            # 2026-11-19 修复：取消线此前无任何代码执行，条件单击穿 cancel_below 后
+            # 仍会继续参与判定（如 515790 已跌破 0.66）。取消线是一票否决。
+            cancel_below = order.get('cancel_below')
+            if cancel_below is not None and day_low is not None and day_low <= cancel_below:
+                print(f"[取消线击穿] {name}({code}) 现价{price}｜当日最低 {day_low} <= 取消线 {cancel_below} → 条件单失效")
+                continue
             results = []
             all_ok = True
             for gate in order['gates']:
