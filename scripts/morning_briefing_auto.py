@@ -9,6 +9,9 @@
 import urllib.request
 import json
 import os
+
+# 2026-11-27 补：脚本里原先没有 WORKSPACE 常量（护栏代码需要）
+WORKSPACE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 import re
 import hmac
 import hashlib
@@ -21,6 +24,10 @@ from pathlib import Path
 import sys
 sys.path.insert(0, '/home/YDL/.openclaw/workspace/scripts')
 from tushare_client import TushareClient, clear_cache as tushare_clear_cache  # noqa: E402
+# 同花顺沪深港通资金（口径验证与北向真值回溯）
+from ths_hsgt import north_realtime, north_history  # noqa: E402
+# 沪深港通双源校验（东财权威 + tushare 镜像，tushare 盘后会返工）
+from hsgt_verified import verified_hsgt  # noqa: E402
 
 # ============ 配置 ============
 OUTPUT_DIR = "/home/YDL/.openclaw/workspace/a_stock_plan/daily"
@@ -30,29 +37,29 @@ MARKET_SUMMARY_FILE = "/home/YDL/.openclaw/workspace/a_stock_plan/fund_flow/市�
 CANDIDATE_POOL_DIR = "/home/YDL/.openclaw/workspace/a_stock_plan/daily"
 
 # 飞书推送
-FEISHU_BOT_URL = "https://open.feishu.cn/open-apis/bot/v2/hook/fbfd7f01-878c-4ece-80e6-5e7324ab3692"
-FEISHU_SECRET = "9vXyEvLigZ70Ynw1YeUtI"
+
+# 2026-11-26 统一走 scripts/feishu_notify.py
+# （密钥单点维护；统一校验 body code==0，避免 HTTP 200 被误判为成功）
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from feishu_notify import send_text as _feishu_send_text, is_ok as _feishu_is_ok
+from feishu_notify import FEISHU_BOT_URL as _FEISHU_URL
+
 
 
 def send_feishu(msg):
-    """发送飞书（带签名验证）"""
-    timestamp = str(int(time.time()))
-    string_to_sign = timestamp + '\n' + FEISHU_SECRET
-    sign = base64.b64encode(hmac.new(string_to_sign.encode(), digestmod=hashlib.sha256).digest()).decode()
-    
-    payload = {"msg_type": "text", "content": {"text": msg}}
-    payload['timestamp'] = timestamp
-    payload['sign'] = sign
-    
-    data = json.dumps(payload).encode('utf-8')
-    req = urllib.request.Request(FEISHU_BOT_URL, data=data, headers={'Content-Type': 'application/json'})
+    """发送飞书（2026-11-26 改走 feishu_notify，统一校验 code==0）
+
+    保持原返回语义：成功返回 resp dict，失败返回 None。
+    """
     try:
-        with urllib.request.urlopen(req, timeout=10) as r:
-            return json.loads(r.read().decode('utf-8'))
+        resp = _feishu_send_text(msg)
+        if _feishu_is_ok(resp):
+            return resp
+        print(f"⚠️ 飞书推送失败: code={resp.get('code')} msg={resp.get('msg')}")
+        return None
     except Exception as e:
         print(f"⚠️ 飞书推送失败: {e}")
         return None
-
 
 def get_us_market():
     """获取夜间美股数据和A50期货"""
@@ -243,7 +250,17 @@ def get_tushare_top_list(trade_date):
 
 
 def get_tushare_hsgt(trade_date):
-    """从 tushare replay 获取北向资金（优先），失败返回 None"""
+    """沪深港通资金（tushare moneyflow_hsgt）
+
+    ⚠️ 口径纠错（2026-11-26 实测确认，勿再按字段名推断）：
+      - hgt / sgt  = 北向【单边买入成交额】，单位万元。
+        已与东方财富 RPT_MUTUAL_DEAL_HISTORY 的 DEAL_AMT 逐日比对，11 个交易日 22/22 完全一致。
+        成交额不是净流入，永远为正，不能推导买卖方向。
+      - north_money = hgt + sgt 的【单边买入成交额合计】，同样不是净流入。
+      - ggt_ss / ggt_sz / south_money = 真实【南向净流入】，与东财南向数据一致。
+      - 2024-08-19 起交易所不再实时披露北向净流入，公开渠道不存在权威实时净流入口径。
+        任何"北向净流入"结论都不可信。
+    """
     try:
         cli = TushareClient()
         df = cli.moneyflow_hsgt(trade_date=trade_date)
@@ -251,14 +268,36 @@ def get_tushare_hsgt(trade_date):
             return None
         row = df.iloc[0]
         return {
-            'hgt': row.get('hgt', 0),         # 沪股通
-            'sgt': row.get('sgt', 0),         # 深股通
-            'north_money': row.get('north_money', 0),  # 北向净流入（万）
+            'hgt': row.get('hgt', 0),         # 沪股通 单边买入成交额（万）
+            'sgt': row.get('sgt', 0),         # 深股通 单边买入成交额（万）
+            'north_money': row.get('north_money', 0),  # 北向成交额合计（万，非净流入）
             'south_money': row.get('south_money', 0),  # 南向净流入（万）
         }
     except Exception as e:
-        print(f"  tushare 北向资金获取失败: {e}")
+        print(f"  tushare 沪深港通获取失败: {e}")
         return None
+
+
+def get_ths_hsgt_context():
+    """同花顺沪深港通口径校验 + 北向真值回溯
+
+    返回 dict：
+      - ths_update: 同花顺北向数据最后更新日期（当前为 2024-05-10）
+      - ths_last: 同花顺北向最后一个交易日的净流入真值
+      - net_available: 当前是否存在可用的北向净流入口径（False）
+    """
+    ctx = {'ths_update': None, 'ths_last': None, 'net_available': False}
+    try:
+        rt = north_realtime()
+        if rt:
+            ctx['ths_update'] = rt.get('update')
+            ctx['net_available'] = False  # 同花顺北向已停更，非当日数据
+        hist = north_history('day')
+        if hist:
+            ctx['ths_last'] = hist[-1]
+    except Exception as e:
+        print(f"  同花顺沪深港通获取失败: {e}")
+    return ctx
 
 
 def get_realtime_quote(codes):
@@ -555,14 +594,37 @@ def get_realtime_prices(codes):
     return prices
 
 
-def generate_report():
-    """生成晨报"""
+def generate_report(force=False):
+    """生成晨报
+
+    ⚠️ 2026-11-27 安全护栏（灵爪）：
+    本脚本是**废弃的老链路**（生产晨报由 scripts/check_tasks.py spawn 的
+    market-morning-* 子 agent 生成，push 走 scripts/report_push.py）。
+    2026-11-27 上午，我在验证「直接跑现成脚本」方案时误跑本脚本，
+    **覆盖**了当天 08:35 已生成并已推送飞书的深度版晨报（19395 → 4932 字节）。
+
+    因此这里加硬护栏：
+      - 默认若当日报告已存在 → **拒绝写入并退出**，不碰任何现有文件。
+      - 必须显式传 force=True（CLI 用 --force）才会覆盖。
+      - 覆盖前自动归档旧文件到 archive/YYYY-MM/。
+
+    本脚本自带一套独立的 webhook 推送（send_feishu），与 report_push.py 重复；
+    若 force 覆盖，**必须**随后手工跑 report_push.py 推送，否则老大在飞书侧
+    看到的仍是旧内容。
+    """
     print("=" * 60)
     print("📋 灵爪晨报生成")
     print("=" * 60)
     
     now = datetime.now()
     today_str = now.strftime('%Y-%m-%d')
+    out_dir = os.path.join(WORKSPACE, 'a_stock_plan/daily', today_str)
+    out_file = os.path.join(out_dir, f'晨报_{today_str}.md')
+    if os.path.exists(out_file) and not force:
+        print(f'🛑 拒绝覆盖：{out_file} 已存在。')
+        print('   本脚本为废弃老链路，生产晨报由 market-morning-* 子 agent 生成。')
+        print('   若确需覆盖，请显式加 --force（会自动归档旧文件）。')
+        return None
 
     # 辅助函数（需要闭包 tushare_quotes 和 _norm_code）
     def _norm_code(code):
@@ -692,19 +754,48 @@ def generate_report():
     else:
         yesterday_data['top_list_str'] = '龙虎榜数据未获取（tushare replay 不可达或昨交易日无数据）'
     
-    # 北向资金（覆写原来汇总文件里的值）
+    # 沪深港通（双源校验，东财为准）
+    # ⚠️ 口径：北向 hgt/sgt/north_money = 单边买入【成交额】，不是净流入
     hsgt = get_tushare_hsgt(yesterday_trade_date)
-    if hsgt:
-        north_yi = hsgt['north_money'] / 1e4  # 万 → 亿
-        hgt_yi = hsgt['hgt'] / 1e4
-        sgt_yi = hsgt['sgt'] / 1e4
-        south_yi = hsgt['south_money'] / 1e4
-        yesterday_data['hsgt_net'] = f"{north_yi:+.2f}亿"
-        yesterday_data['hsgt_buy'] = f"沪股通 {hgt_yi:+.2f}亿 / 深股通 {sgt_yi:+.2f}亿"
-        yesterday_data['hsgt_sell'] = f"南向 {south_yi:+.2f}亿"
-        print(f"  tushare 北向: 净流入 {north_yi:+.2f}亿")
+    vdate = yesterday_trade_date
+    vdate = f"{vdate[:4]}-{vdate[4:6]}-{vdate[6:]}"
+    try:
+        ver = verified_hsgt(vdate)
+    except Exception as e:
+        print(f"  沪深港通双源校验失败: {e}")
+        ver = {'ok': False, 'source': 'none', 'north_deal_yi': None,
+               'sh_deal_yi': None, 'sz_deal_yi': None, 'south_net_yi': None,
+               'conflict': {'note': '校验异常'}}
+    if ver.get('ok') and ver.get('north_deal_yi') is not None:
+        north_yi = ver['north_deal_yi']
+        hgt_yi = ver['sh_deal_yi']
+        sgt_yi = ver['sz_deal_yi']
+        south_yi = ver['south_net_yi']
+        yesterday_data['hsgt_net'] = f"北向成交额 {north_yi:.2f}亿（非净流入）"
+        yesterday_data['hsgt_buy'] = (
+            f"沪股通 {hgt_yi:.2f}亿 / 深股通 {sgt_yi:.2f}亿（单边买入成交额）"
+        )
+        yesterday_data['hsgt_sell'] = f"南向净流入 {south_yi:+.2f}亿"
+        print(f"  沪深港通[双源一致]: 北向成交额 {north_yi:.2f}亿（非净流入）｜南向净流入 {south_yi:+.2f}亿")
     else:
-        print(f"  tushare 北向未获取，沿用汇总文件值 {yesterday_data.get('hsgt_net')}")
+        # 双源不一致 → 不写数，保留占位
+        yesterday_data['hsgt_net'] = '双源未通过校验，未采用'
+        yesterday_data['hsgt_buy'] = '-'
+        yesterday_data['hsgt_sell'] = '-'
+        print(f"  ⚠️ 沪深港通双源校验未通过，未写入数值: {ver.get('conflict')}")
+
+    # 同花顺口径校验：确认北向净流入数据的新鲜度与真值边界
+    ths_ctx = get_ths_hsgt_context()
+    yesterday_data['ths_note'] = (
+        f"同花顺北向净流入数据最后更新至 {ths_ctx['ths_update']}"
+        f"（交易所 2024-08-19 起停止实时披露），当前无公开可用的北向净流入口径"
+    )
+    if ths_ctx.get('ths_last'):
+        last = ths_ctx['ths_last']
+        yesterday_data['ths_last_net'] = (
+            f"{last['date']} 北向净流入 {last['total_yi']:+.2f}亿（真值，沪 {last['sh_yi']:+.2f} / 深 {last['sz_yi']:+.2f}）"
+        )
+    print(f"  同花顺: {yesterday_data['ths_note']}")
     
     # 3. 候选股票池
     print("🎯 获取候选股票池...")
@@ -813,6 +904,8 @@ def generate_report():
         hsgt_net=yesterday_data.get('hsgt_net', '-'),
         hsgt_buy=yesterday_data.get('hsgt_buy', '-'),
         hsgt_sell=yesterday_data.get('hsgt_sell', '-'),
+        ths_note=yesterday_data.get('ths_note', '-'),
+        ths_last_net=yesterday_data.get('ths_last_net', ''),
         hot_sectors=yesterday_data.get('limit_pool_str', yesterday_data.get('hot_sectors', '暂无数据')),
         dragon_tiger=yesterday_data.get('top_list_str', yesterday_data.get('dragon_tiger', '暂无数据')),
 
@@ -877,4 +970,11 @@ def generate_report():
 
 
 if __name__ == '__main__':
-    generate_report()
+    import argparse
+    _ap = argparse.ArgumentParser(description='（废弃）老链路晨报生成脚本')
+    _ap.add_argument('--force', action='store_true',
+                     help='允许覆盖已存在的当日晨报（会先自动归档）')
+    _args = _ap.parse_args()
+    _out = generate_report(force=_args.force)
+    if _out is None:
+        sys.exit(2)

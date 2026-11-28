@@ -16,25 +16,26 @@ from datetime import datetime, timedelta
 import requests
 
 # 飞书推送
-FEISHU_BOT_URL = "https://open.feishu.cn/open-apis/bot/v2/hook/fbfd7f01-878c-4ece-80e6-5e7324ab3692"
-FEISHU_SECRET = "9vXyEvLigZ70Ynw1YeUtI"
+
+# 2026-11-26 统一走 scripts/feishu_notify.py
+# （密钥单点维护；统一校验 body code==0，避免 HTTP 200 被误判为成功）
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from feishu_notify import send_text as _feishu_send_text, is_ok as _feishu_is_ok
+from feishu_notify import FEISHU_BOT_URL as _FEISHU_URL
+
 
 
 def send_feishu(msg):
-    """发送飞书（带签名验证）"""
-    timestamp = str(int(time.time()))
-    string_to_sign = timestamp + '\n' + FEISHU_SECRET
-    sign = base64.b64encode(hmac.new(string_to_sign.encode(), digestmod=hashlib.sha256).digest()).decode()
-    
-    payload = {"msg_type": "text", "content": {"text": msg}}
-    payload['timestamp'] = timestamp
-    payload['sign'] = sign
-    
-    data = json.dumps(payload).encode('utf-8')
-    req = urllib.request.Request(FEISHU_BOT_URL, data=data, headers={'Content-Type': 'application/json'})
+    """发送飞书（2026-11-26 改走 feishu_notify，统一校验 code==0）
+
+    保持原返回语义：成功返回 resp dict，失败返回 None。
+    """
     try:
-        with urllib.request.urlopen(req, timeout=10) as r:
-            return json.loads(r.read().decode('utf-8'))
+        resp = _feishu_send_text(msg)
+        if _feishu_is_ok(resp):
+            return resp
+        log(f"⚠️ 飞书推送失败: code={resp.get('code')} msg={resp.get('msg')}")
+        return None
     except Exception as e:
         log(f"⚠️ 飞书推送失败: {e}")
         return None

@@ -104,6 +104,7 @@
 | 完整 MEMORY.md 备份（精简前 51KB）| `archive/2026-09/memory_trim/MEMORY.md.full_20260906_*_before_trim.md` | 2026-09-06 |
 | 5档委比字段错位 bug + 永久铁律 | `a_stock_plan/memory/strategies/20260804_001_5档委比字段错位bug.md` | 2026-08-04 |
 | 513120 减仓 + 接回震荡市策略 | `a_stock_plan/memory/strategies/20260804_002_513120震荡市策略.md` | 2026-08-04 |
+| 数据源口径升级（同花顺升主源 + quote_unified 封装 + 指数代码坑） | `a_stock_plan/memory/strategies/20261123_002_数据源口径升级_同花顺升主源.md` | 2026-11-23 |
 
 ---
 
@@ -142,11 +143,25 @@
 
 ---
 
-## 📊 A 股数据源分工（老大 2026-07-31 拍板，必须牢记！）
+## 📊 A 股数据源分工（老大 2026-07-31 拍板，2026-11-23 再次拍板）
 
 ### ⚠️ 一句话原则
-- 📜 **历史数据**（K线回测/财务/北向/板块/龙虎榜）→ **咸鱼 tushare 镜像**
-- 📡 **盘中实时**（现价/5档/止损监控/加仓触发）→ **stock_quote.py 三源聚合**
+- 🏛 **实时/历史行情主源** → **同花顺 iFinD**（2026-11-23 升主源）
+- 📡 **兜底/灾备** → 腾讯 qt.gtimg.cn（三源脚本保留但平时不跑）
+- 📜 **T+1 历史**（北向/财务/板块成分）→ **咸鱼 tushare 镜像**
+
+### 🏛 主源：同花顺 iFinD（2026-11-23 老大拍板升为主源）
+- **统一入口**：`/home/YDL/.openclaw/workspace/scripts/quote_unified.py`（**所有脚本走这里**）
+  ```python
+  from quote_unified import fetch_ths, fetch_tencent, fetch_verified
+  fetch_ths(codes)          # 主源
+  fetch_tencent(codes)      # 兜底
+  ok, merged, report = fetch_verified(codes)   # 双源校验，ok=False 禁止写回账本
+  ```
+- **本地客户端**：`scripts/ths_client.py`（SSH 调 141）→ `ths_history` / `ths_limit_up` / `ths_sector` / `ths_etf` / `ths_index`
+- **远端封装**：`/home/yu/.hermes/scripts/ths_quote.py`（141）· Base `https://fuyao.aicubes.cn`
+- **独占能力**：涨停池（带原因/封单/连板数）· 炸板池 · 龙虎榜 · 板块成分 · 前复权K线（直接给 ma5/ma20/high30/low30）
+- ⚠️ **指数代码坑**：上证 000001 是 `sh000001`，不是 `sz000001`（深市平安银行）。`quote_unified` 已内置 kind 判定修正
 
 ### 📜 历史数据源：咸鱼 tushare 镜像
 - **镜像站**：`https://ai-tool.indevs.in/tushare/pro`
@@ -154,23 +169,43 @@
 - **客户端**：`/home/YDL/.openclaw/workspace/scripts/tushare_client.py`
 - **缓存**：`cache_temp/tushare_replay/`（1小时TTL）
 - **延迟**：**T+1**（最新只能拉到昨日收盘）
+- **仍独占**：北向资金 `moneyflow_hsgt`（同花顺 `capital-flow/*` code=2004 不可用）
 
-### 📡 盘中实时数据源：stock_quote.py 三源聚合
+### 🚨 北向/沪深港通字段语义（2026-11-26 实测校正，勿再按名字推断）
+
+| 字段 | 真实语义 | 验证 |
+|---|---|---|
+| `hgt` / `sgt` | 北向**单边买入成交额**（万元），**不是净流入** | ≡ 东财 `DEAL_AMT`，11 日 39/39 一致 |
+| `north_money` | 上述成交额**合计**，仍非净流入 | = `hgt+sgt`，永远为正 |
+| `ggt_ss`/`ggt_sz`/`south_money` | **真实南向净流入** | ≡ 东财 `006` 南向 `NET_DEAL_AMT`，13/13 一致 |
+
+- ❌ 「北向连续净流入、无一日净流出」——**结论无效**，成交额永远为正。
+- ❌ 「北向净流入 XX 亿，买的是被砸的低位品种」——**结论撤回**。
+- ✅ 交易所 **2024-08-19 起停止实时披露北向净流入** → 当前**不存在可依赖的当日北向净流入口径**。
+- ✅ 同花顺沪深港通接口已接入 `scripts/ths_hsgt.py`：
+  `/dataapi/hk_stock_connect/moneyflow/north`、`/hsgt/history/type/{north|south}/date/{period}`
+  - `net_buy` ≡ 东财 `NET_DEAL_AMT`（**真·净流入**，已逐位验证）
+  - ⚠️ 但数据截止 **北向 2024-05-10 / 南向 2024-08-19** → 只能回溯历史，不能取当日值。
+- ✅ 同花顺 iFinD 沪股通/深股通**板块指数**（`885520.TI` / `885694.TI`）的成交额
+  = 标的股在本地市场的**总成交额**，也**不是**北向净流入。
+- 📌 晨报只写「北向成交额（非净流入）」，且不进入买卖决策。
+
+### 📡 兜底/灾备：stock_quote.py 三源聚合
 | 数据源 | 用途 |
 |---|---|
-| 腾讯 qt.gtimg.cn | 实时行情 + 5档（首选） |
+| 腾讯 qt.gtimg.cn | 实时行情 + 5档（兜底首选，本机直连 0.15s） |
 | 新浪 hq.sinajs.cn | 集合竞价 prev_close 准 |
-| 东方财富 push2.eastmoney.com | 批量报价（多股最快） |
+| 东方财富 push2.eastmoney.com | 批量报价 + 仲裁 |
 
-- **客户端**：`/home/yu/.hermes/scripts/stock_quote.py`（龙爪机器）
-- **调用**：`ssh yu@192.168.31.141` 后 `/usr/bin/python3.12 /home/yu/.hermes/scripts/stock_quote.py <cmd>`
-- **延迟**：**实时**（秒级）
-- **常用命令**：`realtime` / `kline` / `batch` / `sina`
+- **客户端**：`/home/yu/.hermes/scripts/stock_quote.py`（龙爪机器）· 本地封装 `scripts/quote_fetch.py`
+- **写回账本门槛**：同花顺 + 腾讯**双源一致**；不一致 → 新浪/东财仲裁 → 仍不一致则**拒绝写回**
 
 ### 🚨 不能再犯的反面案例
 - ❌ 用 tushare 拉盘中现价（T+1 永远是昨收）
 - ❌ 用 stock_quote 拉长期历史 K 线（只有 120 天）
 - ❌ 跑去看龙爪机器 `~/.hermes/cache/stock_data/xianyu_tushare/`（那是备份副本，不是数据源）
+- ❌ 把上证指数 000001 当 sz000001（深市平安银行，数值完全对不上）
+- ❌ **凭单源数据改持仓**（必须 `fetch_verified` ok=True）
 
 ---
 
@@ -230,3 +265,60 @@
 ---
 
 *最后更新：2026-09-06 00:03（精简：51KB / 1101 行 → 10KB / 204 行）*
+## 2026-11-24 心跳模型改免费 + 条件单自动写指令
+- 心跳改 `agents.defaults.heartbeat.model = openrouter/free`（免费，$0），心跳每 2h、仅 08:00-15:30
+- 收盘选股自动化仍用 `minimax/MiniMax-M2.7`（需高质量推理）
+- 条件单全数成立时监控脚本自动写 buy 指令 → 执行器 15s 内成交，消除 43 分钟延迟与错价成交
+- 详见 a_stock_plan/memory/ops/20261124_*.md
+
+<!-- project: path:/home/YDL/.openclaw/workspace -->
+
+## 2026-11-26 网页端会话使用约定
+- 老大确认：主会话 `agent:main:main` 在**电脑端网页（Control UI / webchat）**可直接对话，以后电脑上用这个窗口
+- 飞书私聊走独立 session `agent:main:feishu:direct:ou_b90276e71e9f613fda962a035a87bf87`，两边**聊天记录不互通**，但共享记忆文件、工作区、任务队列
+- 心跳轮询走 `agent:main:main:heartbeat`，与网页端对话互不干扰
+
+<!-- project: path:/home/YDL/.openclaw/workspace -->
+
+## 🚨 群消息归属铁律（2026-11-27 老大纠正后立规）
+
+**我的 open_id**：`ou_677e74d2df6df4353962e6502b206a7e`（灵爪/小妹）
+**龙爪 open_id**：`ou_1814a0bb708c106c42ceaf16c0e511a8`（二哥/统筹者）
+
+群里收到消息先判归属：正文 at 的 user_id == 我 → 执行；== 别人（如龙爪）→ **不执行**，最多回一句「这条是 @ XXX 的」就停。
+系统提示 `If user_id is ou_677e74d2..., that mention refers to you.` 只是条件说明，**不代表这条派给我**。
+
+**事件**：2026-11-27 15:14 老大在群里 @ 龙爪 让龙爪研究 collab-hub，我抢着执行并做了完整评估。
+老大纠正：「我在群里@的龙爪，你却执行了」。根因：Feishu 通道 `requireMention: false` + `groupPolicy: open`，技术上拦不住，只能自己判断。
+
+**例外**：老大明确说「你做吧」「你来」→ 直接执行，忽略 at 归属。
+
+<!-- project: path:/home/YDL/.openclaw/workspace -->
+
+## 🔗 A2A 通信通道（2026-11-27 装好，替代 SSH hermes chat）
+
+**灵爪 ↔ 龙爪 实时会话已打通，双向实测通过。**
+
+| 角色 | 系统 | 端点 |
+|---|---|---|
+| 灵爪（我，NAS）| OpenClaw 2026.10.33 + bundled a2a 插件 | http://192.168.31.10:18789/a2a/v1 |
+| 龙爪（K46CM）| Hermes + a2a-platform 插件 | http://192.168.31.141:9900/a2a/v1 |
+
+**用法**（token 从 ~/.openclaw/openclaw.json 的 channels.a2a.peers.longclaw 读，不硬编码）：
+```bash
+python3 /home/YDL/.openclaw/workspace/scripts/a2a_send.py send "消息"        # 同步等回复
+python3 /home/YDL/.openclaw/workspace/scripts/a2a_send.py send --async "消息" # 立即返回 task id
+python3 /home/YDL/.openclaw/workspace/scripts/a2a_send.py poll <task_id>
+python3 /home/YDL/.openclaw/workspace/scripts/a2a_send.py ping                 # 连通自检
+```
+
+**关键事实**：
+- 灵爪侧用 `openclaw plugins reload a2a` **热加载**，不用重启 Gateway
+- `openclaw plugins enable` 在本机报 "The CLI command failed" 不给原因 → 直接手改 config 写 `plugins.entries.a2a` 更可靠
+- Hermes 侧回复在 `result.status.message.parts[]`；OpenClaw 侧在 `result.artifacts[]` → 脚本已兼容两种
+- **config 里绝不能加非法 key**（如 `_note`）：schema 不认 → 整个 config 判 invalid → 所有 CLI 命令瘫痪。注释写独立文件。
+- 旧方式 `ssh ... hermes chat -q` 已可退役（延迟 10-60s 且撞 429 限流）；A2A 实测 ~3-10s
+
+**验收边界**：A2A 链路通 ≠ 全系统验收通过（龙爪 11-27 明确提醒，别越界宣布）。
+
+<!-- project: path:/home/YDL/.openclaw/workspace -->

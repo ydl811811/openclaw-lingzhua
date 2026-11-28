@@ -12,16 +12,28 @@ import requests
 import re
 from datetime import datetime
 
-FEISHU_BOT_URL = "https://open.feishu.cn/open-apis/bot/v2/hook/fbfd7f01-878c-4ece-80e6-5e7324ab3692"
+
+# 2026-11-26 统一走 scripts/feishu_notify.py
+# （密钥单点维护；统一校验 body code==0，避免 HTTP 200 被误判为成功）
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from feishu_notify import send_text as _feishu_send_text, is_ok as _feishu_is_ok
+from feishu_notify import FEISHU_BOT_URL as _FEISHU_URL
+
 # 2026-10-23 修复：原值被写成 "9vXyEv…eUtI"（省略号占位），导致签名校验失败，
 # 但 send_feishu() 不检查响应体，脚本仍打印 "✅ 报告已发送到飞书" —— 静默丢报告。
 # 正确值与 候选股买入信号监控.py / auction_monitor.py 保持一致。
-FEISHU_SECRET = "9vXyEvLigZ70Ynw1YeUtI"
 
 # 候选股列表（从监控脚本读取）
 WATCHLIST_CODES = ['002475', '300552', '600552', '300613', '603876', '300623', '002407', '603379', '515790',
                    # 2026-11-19 老大指示加入：600619 海立股份（11/19 涨停，量比2.90 换手14.3%）
-                   '600619']
+                   '600619',
+                   # 2026-11-24 收盘后新增：机器人链回踩候选（涨停 25/50 家，主线成建制）
+                   # 筛选口径：机器人链涨停 + MA20 斜率>0 + 偏离 MA20 在 0~8% + 非偏离过大
+                   '605488',  # 福莱新材 2连板 柔性传感+数据采集手套
+                   '002931',  # 锋龙股份 2连板 机器人关节+优必选
+                   '603666',  # 亿嘉和 2连板 人形机器人+华为云
+                   '002164',  # 宁波东力 2连板 人形机器人+精密减速器
+                   '002708']  # 光洋股份 2连板 机器人关节+黄山国资
 
 def get_realtime(codes):
     """获取实时价格"""
@@ -117,48 +129,20 @@ def calculate_buy_zone(price, ma5, ma20, low30, high30):
     }
 
 def send_feishu(msg):
-    """发送飞书消息
+    """发送飞书消息（2026-11-26 改走 feishu_notify）
 
-    2026-10-23 修复：原实现不解析响应体，飞书返回 HTTP 200 但 body 里
-    {"code":19021,"msg":"sign match fail"} 时也会被当成成功，导致报告静默丢失。
-    现在必须校验 body 中的 code==0，否则抛异常由调用方显式处理。
+    原实现已要求校验 body 中 code==0（飞书返回 HTTP 200 但 code!=0 时
+    sign match fail 会误判成功 → 报告静默丢失），该口径保持不变。
     """
-    import hashlib
-    import hmac
-    import base64
-    import urllib.request
-
-    now = time.time()
-    timestamp = str(int(now))
-    string_to_sign = timestamp + '\n' + FEISHU_SECRET
-    sign = base64.b64encode(hmac.new(string_to_sign.encode(), digestmod=hashlib.sha256).digest()).decode()
-
-    payload = {
-        "msg_type": "text",
-        "content": {"text": msg},
-        "timestamp": timestamp,
-        "sign": sign
-    }
-    data = json.dumps(payload).encode('utf-8')
-    req = urllib.request.Request(FEISHU_BOT_URL, data=data, headers={'Content-Type': 'application/json'})
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            body = resp.read().decode('utf-8')
+        resp = _feishu_send_text(msg)
     except Exception as e:
         print(f"❌ 发送失败(网络异常): {e}")
         return False
-
-    try:
-        parsed = json.loads(body)
-    except Exception:
-        print(f"❌ 发送失败(响应无法解析): {body[:200]}")
-        return False
-
-    if parsed.get('code') == 0:
-        print(f"✅ 飞书投递成功: {body[:120]}")
+    if _feishu_is_ok(resp):
+        print(f"✅ 飞书投递成功: {str(resp)[:120]}")
         return True
-
-    print(f"❌ 发送失败(飞书返回错误): code={parsed.get('code')} msg={parsed.get('msg')}")
+    print(f"❌ 发送失败(飞书返回错误): code={resp.get('code')} msg={resp.get('msg')}")
     return False
 
 def main():

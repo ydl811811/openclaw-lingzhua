@@ -61,6 +61,14 @@ def fetch_tencent(codes=None):
         try:
             close = float(p[3]); prev = float(p[4]); open_ = float(p[5])
             high = float(p[33]); low = float(p[34])     # ✅ 修正
+            # 2026-11-23 修复 P0：盘前（集合竞价前 / 当日尚无成交）腾讯/新浪
+            # 对 high/low 返回 0.000。原实现直接透传 0，导致下游
+            # 「当日最低 <= 止损线」判定在 09:10 误触发止损清仓 512690。
+            # 修复：<=0 一律置 None（表示该字段当前无有效值）。
+            if high <= 0:
+                high = None
+            if low <= 0:
+                low = None
             pct = (close - prev) / prev * 100
             out[code] = {
                 'close': close, 'prev': prev, 'open': open_,
@@ -91,6 +99,10 @@ def fetch_sina(codes=None):
         try:
             open_ = float(p[1]); prev = float(p[2]); close = float(p[3])
             high = float(p[4]); low = float(p[5])
+            if high <= 0:
+                high = None
+            if low <= 0:
+                low = None
             pct = (close - prev) / prev * 100
             out[code] = {
                 'close': close, 'prev': prev, 'open': open_,

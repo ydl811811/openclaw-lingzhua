@@ -18,8 +18,13 @@ WORKSPACE = "/home/YDL/.openclaw/workspace"
 CACHE_DIR = "/home/YDL/.openclaw/agent_stock_work/cache_temp"
 
 # 飞书推送
-FEISHU_BOT_URL = "https://open.feishu.cn/open-apis/bot/v2/hook/fbfd7f01-878c-4ece-80e6-5e7324ab3692"
-FEISHU_SECRET = "9vXyEvLigZ70Ynw1YeUtI"
+
+# 2026-11-26 统一走 scripts/feishu_notify.py
+# （密钥单点维护；统一校验 body code==0，避免 HTTP 200 被误判为成功）
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from feishu_notify import send_text as _feishu_send_text, is_ok as _feishu_is_ok
+from feishu_notify import FEISHU_BOT_URL as _FEISHU_URL
+
 
 # ============ 持仓配置（自动从台账读取）============
 POSITIONS = {
@@ -215,26 +220,13 @@ def make_strategy(analysis):
 # ============ 发送飞书 ============
 
 def send_feishu(msg):
-    import hashlib
-    import hmac
-    import base64
-    
+    """飞书推送（2026-11-26 改走 feishu_notify）"""
     try:
-        timestamp = str(int(time.time()))
-        string_to_sign = timestamp + '\n' + FEISHU_SECRET
-        sign = base64.b64encode(hmac.new(string_to_sign.encode(), digestmod=hashlib.sha256).digest()).decode()
-        
-        payload = {
-            "msg_type": "text",
-            "content": {"text": msg},
-            "timestamp": timestamp,
-            "sign": sign
-        }
-        data = json.dumps(payload).encode('utf-8')
-        req = urllib.Request(FEISHU_BOT_URL, data=data, headers={'Content-Type': 'application/json'})
-        with urllib.urlopen(req, timeout=10):
-            pass
-        print("飞书推送成功")
+        resp = _feishu_send_text(msg)
+        if _feishu_is_ok(resp):
+            print("飞书推送成功")
+        else:
+            print("飞书推送失败: code=%s msg=%s" % (resp.get('code'), resp.get('msg')))
     except Exception as e:
         print("飞书推送失败: %s" % e)
 

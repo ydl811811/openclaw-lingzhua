@@ -8,19 +8,76 @@
 - 单例模式：只允许一个实例
 """
 import os
+import sys
 import urllib.request
 import json
 import time
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, time as dtime
 
 PID_FILE = "/tmp/stock_monitor.pid"
 TRADING_LEDGER = "/home/YDL/.openclaw/workspace/a_stock_plan/交易记录台账.md"
+# 2026-11-28 Phase2 B10：持仓唯一账本改为模拟盘 positions.json
+# 改前：TRADING_LEDGER（交易记录台账.md）正则解析（易漏字段、且台账「当前持仓」段已标注清空）
+# 改后：SIM_POSITIONS（a_stock_plan/simulated/positions.json），台账仅作展示
+SIM_POSITIONS = "/home/YDL/.openclaw/workspace/a_stock_plan/simulated/positions.json"
 LOG_FILE = "/home/YDL/.openclaw/workspace/logs/stock_monitor.log"
+# 2026-11-28 Phase2 B9：轮询周期 30s → 15s（与 sim-risk-watcher 一致）
+POLL_INTERVAL = 300
+
+# ===== 2026-11-28 老大拍板：轮询改为 5 分钟一次 + 仅交易时段 =====
+# 旧口径：名义 15s + 单轮行情拉取 ~55s → 实际 ~71s。全部作废。
+# 新口径：POLL_INTERVAL = 300s（5 分钟），且只在 9:30-11:30 / 13:00-15:00 扫描。
+# 午休与盘前盘后不空转：直接睡到下一个时段边界再醒（不逐秒 sleep）。
+TRADING_SESSIONS = [
+    (dtime(9, 30), dtime(11, 30)),
+    (dtime(13, 0), dtime(15, 0)),
+]
+
+
+def in_trading_session(now=None):
+    """当前是否处于交易时段（工作日 9:30-11:30 / 13:00-15:00）"""
+    now = now or datetime.now()
+    if now.weekday() >= 5:      # 周末不开市
+        return False
+    t = now.time()
+    return any(s <= t <= e for s, e in TRADING_SESSIONS)
+
+
+def next_session_start(now=None):
+    """下一个交易时段开始时间；当日已无时段则顺延到下一个**工作日**的 9:30"""
+    now = now or datetime.now()
+    t = now.time()
+    if now.weekday() < 5:
+        for s, _e in TRADING_SESSIONS:
+            if t < s:
+                return datetime.combine(now.date(), s)
+    # 今日时段已过（或今日非工作日）→ 顺延到下一个工作日的第一段（跳过周末）
+    d = now.date()
+    for _ in range(7):
+        d = d + timedelta(days=1)
+        if d.weekday() < 5:
+            break
+    return datetime.combine(d, TRADING_SESSIONS[0][0])
+
+
+def sleep_until_next_session(now=None):
+    """睡到下一个交易时段边界（不逐秒空转）。返回实际睡到的时间点。"""
+    now = now or datetime.now()
+    target = next_session_start(now)
+    secs = max(1, int((target - now).total_seconds()))
+    log_msg(f"😴 非交易时段，休眠 {secs}s 至 {target.strftime('%H:%M:%S')}")
+    time.sleep(secs)
+    return target
 
 # 飞书 Webhook 配置（2026-08-05 13:39 从 a_stock_plan/scripts/auto_stock_alert.py 恢复）
-FEISHU_BOT_URL = "https://open.feishu.cn/open-apis/bot/v2/hook/fbfd7f01-878c-4ece-80e6-5e7324ab3692"
-FEISHU_SECRET = "9vXyEvLigZ70Ynw1YeUtI"
+
+# 2026-11-26 统一走 scripts/feishu_notify.py
+# （密钥单点维护；统一校验 body code==0，避免 HTTP 200 被误判为成功）
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from feishu_notify import send_text as _feishu_send_text, is_ok as _feishu_is_ok
+from feishu_notify import FEISHU_BOT_URL as _FEISHU_URL
+
 
 # 需要跳过的品种（已清仓/不再监控）
 SKIP_CODES = {'588080', '512480', '515980', '603876'}
@@ -211,28 +268,17 @@ def log_msg(msg):
         pass
 
 def send_feishu(msg):
-    """飞书 Webhook 发送（主推送通道，2026-08-05 13:39 恢复 + 加签名验证）
-    从 a_stock_plan/scripts/auto_stock_alert.py 完整恢复
+    """飞书 Webhook 发送（2026-11-26 改走 feishu_notify）
+
+    主推送通道。保持原返回语义：成功 True，失败 False。
     """
-    import hmac
-    import hashlib
-    import base64
-
-    timestamp = str(int(time.time()))
-    string_to_sign = timestamp + '\n' + FEISHU_SECRET
-    sign = base64.b64encode(hmac.new(string_to_sign.encode(), digestmod=hashlib.sha256).digest()).decode()
-
-    payload = {"msg_type": "text", "content": {"text": msg}}
-    payload['timestamp'] = timestamp
-    payload['sign'] = sign
-
-    data = json.dumps(payload).encode('utf-8')
-    req = urllib.request.Request(FEISHU_BOT_URL, data=data, headers={'Content-Type': 'application/json'})
     try:
-        resp = urllib.request.urlopen(req, timeout=5)
-        result = resp.read().decode('utf-8')
-        print(f"  ✅ 飞书推送: {result[:100]}")
-        return True
+        resp = _feishu_send_text(msg, timeout=5)
+        if _feishu_is_ok(resp):
+            print(f"  ✅ 飞书推送: {str(resp)[:100]}")
+            return True
+        print(f"  ❌ 飞书推送失败: code={resp.get('code')} msg={resp.get('msg')}")
+        return False
     except Exception as e:
         print(f"  ❌ 飞书推送失败: {e}")
         return False
@@ -249,10 +295,50 @@ def write_sharebox_alert(msg):
     except:
         pass
 
+def parse_positions_from_sim_ledger(path=None):
+    """从模拟盘 positions.json 读取当前持仓（2026-11-28 Phase2 B10）
+
+    改前：parse_positions_from_ledger() 正则解析 交易记录台账.md 的「当前持仓」段
+          （台账该段已标注「已清空」，解析结果与真实持仓不符，且易漏字段）
+    改后：读 a_stock_plan/simulated/positions.json —— 模拟盘唯一账本
+    返回: { code: {name, cost, qty, stop, take, take2, rail, ...} } 或 None
+    """
+    path = path or SIM_POSITIONS
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            d = json.load(f)
+    except Exception as e:
+        print(f"  ❌ 读取模拟盘账本失败: {e}")
+        return None
+    out = {}
+    for p in d.get('positions', []) or []:
+        code = str(p.get('code') or '')
+        if not code:
+            continue
+        qty = int(p.get('shares') or 0)
+        if qty <= 0:
+            continue
+        out[code] = {
+            'name': p.get('name') or code,
+            'cost': float(p.get('cost') or 0),
+            'qty': qty,
+            'stop': float(p.get('stop_loss') or 0) or None,
+            'take': float(p.get('take_profit_1') or 0) or None,
+            'take2': float(p.get('take_profit_2') or 0) or None,
+            'rail': p.get('rail') or '波段',
+            'note': p.get('note') or '',
+            'close': p.get('close'),
+        }
+    return out if out else None
+
+
 def parse_positions_from_ledger(ledger_path):
     """从交易台账解析当前持仓 (2026-08-05 13:25 v2 修复索引错位+限定持仓段)
     逻辑：只在「当前持仓」段落内匹配加粗持仓行，跳过历史持仓表/候选股池
     返回: { code: {name, cost, qty, stop, take, take2} } 或 None
+
+    ⚠️ 2026-11-28 Phase2 B10：已停用（台账不再作持仓源）。
+    保留函数仅供历史参考，实际调用改走 parse_positions_from_sim_ledger()。
     """
     try:
         with open(ledger_path, 'r', encoding='utf-8') as f:
@@ -307,6 +393,120 @@ def parse_positions_from_ledger(ledger_path):
         }
     return positions if positions else None
 
+def evaluate_exit_ladder(code, price, pos, results=None):
+    """出场阶梯判定（2026-11-28 Phase2 B8，对齐 v1.3 §1.4）
+
+    改前：只有 stop / take / take2 三个固定价位，无 MA 阶梯、无减半逻辑。
+    改后：逐层判定，优先级 清仓 > 减半 > 告警：
+      1) 清仓：止损位击穿 / 收盘破 MA30 / 成本回撤 -8%（波段）|-12%（趋势）
+      2) 减半：MA20 斜率向下破 1 根，或斜率向上连续 2 根收盘破 MA20
+      3) 告警：收盘破 MA10（波段另加破 MA5 → 余仓清仓信号，仅提醒）
+      4) 移动止损：浮盈 ≥ +10%（波段→止损上移至成本）/ +15%（趋势→止损上移至 MA20）
+
+    注：本函数只产出**提醒**（监控脚本职责），实际下单由 sim_trade_executor 执行；
+        MA 类判定用日 K 收盘口径（strategy_gates），与执行器的当日最低价止损口径互补。
+    """
+    import sys as _sys, os as _os
+    _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+    try:
+        import strategy_gates as _gates
+    except Exception:
+        _gates = None
+
+    out = {'clear': False, 'clear_reason': '', 'half': False, 'half_reason': '',
+           'warn': False, 'warn_reason': '', 'trail': False, 'trail_reason': ''}
+
+    stop = pos.get('stop')
+    cost = float(pos.get('cost') or 0)
+    rail = _gates.normalize_rail(pos.get('rail')) if _gates else '波段'
+    pct_stop = -8.0 if rail == '波段' else -12.0
+
+    # 1) 清仓层
+    if stop and price <= stop:
+        out['clear'] = True
+        out['clear_reason'] = f"跌破止损位 {stop:.3f}"
+        return out
+    if cost > 0:
+        ret = (price - cost) / cost * 100
+        if ret <= pct_stop:
+            out['clear'] = True
+            out['clear_reason'] = f"成本回撤 {ret:+.2f}% ≤ {pct_stop}%（{rail}轨）"
+            return out
+
+    m = None
+    if _gates:
+        try:
+            m = _gates.trend_metrics(code)
+        except Exception:
+            m = None
+
+    if m and m.get('valid'):
+        ma30 = m.get('ma30')
+        if ma30 and price < ma30:
+            out['clear'] = True
+            out['clear_reason'] = f"收盘破 MA30 {ma30:.3f}"
+            return out
+        # 2) 减半层：MA20 破位（复用 gates 的方向口径）
+        try:
+            _trig, _ns, _why = _gates.ma20_break_recalc(code, m=m, price=price)
+            if _trig:
+                out['half'] = True
+                out['half_reason'] = f"MA20 破位 → 减半（{_why}）"
+            else:
+                slope = m.get('ma20_slope', 0)
+                ma20 = m.get('ma20')
+                if ma20 and price < ma20:
+                    below = _count_below_ma20(code, ma20)
+                    need = (_gates.MA20_DOWN_BREAK_BARS if slope < 0
+                            else _gates.MA20_UP_BREAK_BARS)
+                    if below >= need:
+                        out['half'] = True
+                        out['half_reason'] = (f"收盘破 MA20 {ma20:.3f} 连续 {below} 根"
+                                              f"（需 {need} 根，斜率 {slope:+.2f}%）")
+        except Exception:
+            pass
+        # 3) 告警层
+        if not out['half']:
+            ma10 = m.get('ma10')
+            ma5 = m.get('ma5')
+            if ma10 and price < ma10:
+                out['warn'] = True
+                out['warn_reason'] = f"收盘破 MA10 {ma10:.3f}（仅告警，不动仓）"
+            elif ma5 and price < ma5:
+                out['warn'] = True
+                out['warn_reason'] = (f"收盘破 MA5 {ma5:.3f}"
+                                       + ("（波段轨余仓清仓信号：次日开盘执行）"
+                                          if rail == '波段' else ""))
+        # 4) 移动止损
+        if cost > 0:
+            ret = (price - cost) / cost * 100
+            if rail == '波段' and ret >= 10:
+                out['trail'] = True
+                out['trail_reason'] = f"浮盈 {ret:+.2f}% ≥ +10% → 止损上移至成本价 {cost:.3f}"
+            elif rail == '趋势' and ret >= 15 and m.get('ma20'):
+                out['trail'] = True
+                out['trail_reason'] = f"浮盈 {ret:+.2f}% ≥ +15% → 止损上移至 MA20 {m['ma20']:.3f}"
+    return out
+
+
+def _count_below_ma20(code, ma20, bars=60):
+    """统计连续收盘在 MA20 下方的根数（从最近一根往回数）。"""
+    try:
+        import sys as _sys, os as _os
+        _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+        import strategy_gates as _gates
+        bs = _gates.fetch_kline(code, bars)
+        n = 0
+        for b in reversed(bs):
+            if b['close'] < ma20:
+                n += 1
+            else:
+                break
+        return n
+    except Exception:
+        return 0
+
+
 def check(positions):
     """检查持仓+ETF建仓+大盘联动"""
     state = load_position_state()  # 🆕 8-06 持久化预警状态
@@ -321,7 +521,9 @@ def check(positions):
     
     results = get_realtime(all_codes)
     
-    # ========== 1. 持仓检查 ==========
+    # ========== 1. 持仓检查（2026-11-28 Phase2 B8：改为出场阶梯） ==========
+    # 改前：仅 3 个固定价位（stop / take / take2），无 MA 阶梯、无减半逻辑
+    # 改后：按 v1.3 §1.4 出场阶梯逐层判定（告警/减半/清仓/移动止损/止盈）
     for code, pos in positions.items():
         if code in SKIP_CODES:
             continue
@@ -329,30 +531,56 @@ def check(positions):
             continue
         price = results[code]['price']
         change_pct = results[code]['change_pct']
-        
+
         stop = pos.get('stop')
         take = pos.get('take')
+        take2 = pos.get('take2')
         cost = pos.get('cost', 0)
         qty = pos.get('qty', 0)
         note = pos.get('note', '')
-        
+        rail = pos.get('rail') or '波段'
+
         if qty <= 0:
             continue
-        
-        if stop and price <= stop:
-            alerts.append(f"🚨止损！{pos['name']} 现价{price} ≤ 止损{stop:.2f}")
-        elif take and price >= take:
+
+        ladder = evaluate_exit_ladder(code, price, pos, results)
+
+        # 1) 清仓层：止损位 / MA30 / 百分比止损
+        if ladder['clear']:
+            alerts.append(f"🚨清仓！{pos['name']} 现价{price} ｜ {ladder['clear_reason']}")
+        # 2) 减半层：MA20 破位
+        elif ladder['half']:
+            alerts.append(f"⚠️减半信号！{pos['name']} 现价{price} ｜ {ladder['half_reason']}")
+        # 3) 告警层：破 MA10 / MA5（不动仓，仅提醒）
+        elif ladder['warn']:
+            alerts.append(f"👀告警！{pos['name']} 现价{price} ｜ {ladder['warn_reason']}")
+
+        # 4) 移动止损提示（浮盈达阈值 → 止损应上移）
+        if ladder['trail']:
+            alerts.append(f"📈移动止损！{pos['name']} 现价{price} ｜ {ladder['trail_reason']}")
+
+        # 5) 止盈分档：止盈 1/2 各减 1/3
+        if take and price >= take:
             take_key = code
             if state['take_done'].get(take_key):
                 pass  # 今天已发过，不重复
             else:
-                alerts.append(f"🎯止盈！{pos['name']} 现价{price} ≥ 目标{take:.2f}")
+                alerts.append(f"🎯止盈1！{pos['name']} 现价{price} ≥ 目标{take:.2f}（建议减 1/3）")
                 state['take_done'][take_key] = {
                     'triggered_date': datetime.now().strftime('%Y-%m-%d'),
                     'triggered_price': price,
                     'note': f'已挂单/已处理，不再重复预警'
                 }
-        
+        if take2 and price >= take2:
+            take2_key = f"{code}:tp2"
+            if not state['take_done'].get(take2_key):
+                alerts.append(f"🎯止盈2！{pos['name']} 现价{price} ≥ 目标{take2:.2f}（建议减 1/3）")
+                state['take_done'][take2_key] = {
+                    'triggered_date': datetime.now().strftime('%Y-%m-%d'),
+                    'triggered_price': price,
+                    'note': '已挂单/已处理，不再重复预警'
+                }
+
         if cost > 0 and qty > 0:
             profit_pct = (price - cost) / cost * 100
             if profit_pct <= -3:
@@ -509,7 +737,8 @@ def main():
     last_alert_time = 0
     alert_cooldown = 300  # 5分钟冷却
     last_position_read = 0
-    positions = FALLBACK_POSITIONS
+    # 2026-11-28 Phase2 B10：初始持仓改从 positions.json 读（不再用台账快照写死的 FALLBACK）
+    positions = parse_positions_from_sim_ledger(SIM_POSITIONS) or {}
     position_refresh_interval = 300
     
     # 加载已触发的建仓档位 + 接回档位（避免重启后重复触发）
@@ -579,23 +808,30 @@ def main():
     while True:
         try:
             current_time = time.time()
-            
+
+            # ===== 2026-11-28 老大拍板：只在交易时段轮询，非交易时段不拉行情 =====
+            # 位置放在最前：非交易时段直接睡到下一时段边界，**不读持仓、不拉行情**。
+            if not in_trading_session():
+                sleep_until_next_session()
+                continue
+
             # 每5分钟重新读取持仓
             if current_time - last_position_read > position_refresh_interval:
-                print(f"\n🔄 [{datetime.now().strftime('%H:%M:%S')}] 重新读取交易台账...")
-                # 🆕 2026-08-05 修复：真正从台账读取持仓，而不是用写死的 FALLBACK
-                fresh_positions = parse_positions_from_ledger(TRADING_LEDGER)
+                print(f"\n🔄 [{datetime.now().strftime('%H:%M:%S')}] 重新读取模拟盘账本...")
+                # 2026-11-28 Phase2 B10：持仓源改为 positions.json（唯一账本）
+                # 改前：parse_positions_from_ledger(TRADING_LEDGER) 正则解析交易台账
+                fresh_positions = parse_positions_from_sim_ledger(SIM_POSITIONS)
                 if fresh_positions:
                     positions = fresh_positions
-                    print(f"  📥 读取持仓: {len(positions)} 只")
+                    print(f"  📥 读取持仓: {len(positions)} 只（来源 positions.json）")
                     for code, pos in positions.items():
                         print(f"     {pos['name']}({code}) x{pos['qty']} @¥{pos['cost']}")
                 else:
-                    print("  ⚠️ 台账读取失败，沿用上次持仓")
+                    print("  ⚠️ 模拟盘账本读取失败，沿用上次持仓")
                 last_position_read = current_time
             
             if not is_trading_hours():
-                time.sleep(300)
+                sleep_until_next_session()
                 continue
             
             alerts = check(positions)
@@ -664,7 +900,7 @@ def main():
             else:
                 print(f"✅ [{timestamp}] 持仓正常")
             
-            time.sleep(30)
+            time.sleep(POLL_INTERVAL)
             
         except KeyboardInterrupt:
             print("\n监控已停止")
@@ -672,7 +908,7 @@ def main():
         except Exception as e:
             print(f"错误: {e}")
             log_msg(f"错误: {e}")
-            time.sleep(30)
+            time.sleep(POLL_INTERVAL)
 
 if __name__ == '__main__':
     main()
