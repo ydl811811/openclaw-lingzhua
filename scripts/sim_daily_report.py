@@ -26,7 +26,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-WORKSPACE = "/home/YDL/.openclaw/workspace"
+WORKSPACE = "/vol2/YDL/.openclaw/workspace"
 SIM_DIR = Path(f"{WORKSPACE}/a_stock_plan/simulated")
 POSITIONS = Path(os.environ.get("SIM_POSITIONS", SIM_DIR / "positions.json"))
 DIRECTIVES = Path(os.environ.get("SIM_DIRECTIVES", SIM_DIR / "directives.json"))

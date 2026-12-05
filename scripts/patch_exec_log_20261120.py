@@ -18,8 +18,8 @@
 import pathlib
 import re
 
-P = pathlib.Path("/home/YDL/.openclaw/workspace/scripts/sim_trade_executor.py")
-LOG = pathlib.Path("/home/YDL/.openclaw/workspace/a_stock_plan/simulated/trade_log_2026-11-20.md")
+P = pathlib.Path("/vol2/YDL/.openclaw/workspace/scripts/sim_trade_executor.py")
+LOG = pathlib.Path("/vol2/YDL/.openclaw/workspace/a_stock_plan/simulated/trade_log_2026-11-20.md")
 src = P.read_text(encoding="utf-8")
 orig_len = len(src)
 R = []

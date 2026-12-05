@@ -24,7 +24,7 @@ import shutil
 from datetime import datetime
 from pathlib import Path
 
-WORKSPACE = "/home/YDL/.openclaw/workspace"
+WORKSPACE = "/vol2/YDL/.openclaw/workspace"
 SIM_DIR = Path(f"{WORKSPACE}/a_stock_plan/simulated")
 POSITIONS = Path(os.environ.get("SIM_POSITIONS", SIM_DIR / "positions.json"))
 DIRECTIVES = Path(os.environ.get("SIM_DIRECTIVES", SIM_DIR / "directives.json"))
@@ -38,6 +38,13 @@ CARRY_OVER = [
     {"code": "512690", "name": "酒ETF", "rail": "波段",
      "shares": 24000, "cost": 0.41,
      "stop_loss": 0.415, "take_profit_1": 0.44, "take_profit_2": 0.45,
+     # 2026-12-04 P0 修复：11-24 决策「止盈 0.44 开启自动减半（take_profit_auto=half），
+     # 0.45 清仓位未开自动」在 11-29 账本重建时被**静默丢弃**（本结构只搬了
+     # take_profit_1/2，没搬 take_profit_auto）→ 自动止盈分支首行 continue，
+     # 止盈从未触发过。归档 positions.json.bak.20261125_0945_polluted_pre_rollback
+     # 证明 11-25~11-27 账本里确实是 "half"，断点就在这次重建。
+     # 「原样结转」的语义要求把**开关**也一起结转，否则结转出来的配置是哑的。
+     "take_profit_auto": "half",
      "note": "老大 11/24 特意保留的防御底仓，结转自 11-28 账本"},
 ]
 
@@ -68,6 +75,8 @@ def main():
             "pnl_pct": 0.0, "market_value": mv,
             "stop_loss": c["stop_loss"],
             "take_profit_1": c["take_profit_1"], "take_profit_2": c["take_profit_2"],
+            # 2026-12-04 P0：连同 take_profit_auto 开关一起结转，否则「原样结转」出来的是哑配置
+            "take_profit_auto": c.get("take_profit_auto"),
             "note": c["note"], "spec_version": SPEC_VERSION,
             "opened_at": f"{SIM_START_DATE}T00:00:00", "env_k": None,
             "shape": None, "risk_share": None, "carried_over": True,

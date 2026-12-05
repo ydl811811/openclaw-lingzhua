@@ -1,0 +1,11 @@
+[Unit]
+Description=OpenClaw 残留 MCP 子进程回收 - 每小时
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=60min
+AccuracySec=2min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

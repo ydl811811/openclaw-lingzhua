@@ -33,22 +33,37 @@ import urllib.request
 #   1) 环境变量 LINGZHUA_FEISHU_BOT_URL / LINGZHUA_FEISHU_SECRET
 #   2) 密钥文件 ~/.openclaw/secrets/feishu_bot.env（权限 600，不进仓库）
 #   3) 内置兜底（保证历史环境仍可运行；换密钥时改这里 + 密钥文件）
-_SECRET_FILE = os.path.expanduser('~/.openclaw/secrets/feishu_bot.env')
+# 2026-12-03 修复：NAS 上 ~/.openclaw 与实际 OPENCLAW_HOME 不同。
+#   ~/.openclaw/openclaw.json 是指向 /vol2/YDL/.openclaw/openclaw.json 的软链，
+#   但 secrets/ 目录只存在于真实 OPENCLAW_HOME 下 -> 旧写法只找
+#   /home/YDL/.openclaw/secrets/feishu_bot.env（不存在）-> 推送报「凭据缺失」。
+#   现在按候选列表依次找第一个可读文件。
+_SECRET_CANDIDATES = [
+    os.path.expanduser('~/.openclaw/secrets/feishu_bot.env'),
+    os.path.join(os.environ.get('OPENCLAW_HOME', ''), 'secrets', 'feishu_bot.env'),
+    '/vol2/YDL/.openclaw/secrets/feishu_bot.env',
+]
 
 
 def _load_secret_file():
     """从密钥文件读取 KEY=VALUE。文件不存在或不可读时返回空 dict。"""
     out = {}
-    try:
-        with open(_SECRET_FILE, encoding='utf-8') as f:
-            for ln in f:
-                ln = ln.strip()
-                if not ln or ln.startswith('#') or '=' not in ln:
-                    continue
-                k, v = ln.split('=', 1)
-                out[k.strip()] = v.strip()
-    except Exception:
-        pass
+    for path in _SECRET_CANDIDATES:
+        if not path:
+            continue
+        try:
+            with open(path, encoding='utf-8') as f:
+                data = {}
+                for ln in f:
+                    ln = ln.strip()
+                    if not ln or ln.startswith('#') or '=' not in ln:
+                        continue
+                    k, v = ln.split('=', 1)
+                    data[k.strip()] = v.strip()
+            if data:
+                return data
+        except Exception:
+            continue
     return out
 
 

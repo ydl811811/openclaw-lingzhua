@@ -28,7 +28,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from tushare_client import get_client
 
-WORKSPACE = "/home/YDL/.openclaw/workspace"
+WORKSPACE = "/vol2/YDL/.openclaw/workspace"
 
 # v1.6 参数
 SINGLE_STOCK_CAP_RATIO = 0.30

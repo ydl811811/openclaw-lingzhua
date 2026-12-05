@@ -12,9 +12,10 @@
 回测按 71s 保守条件模拟。本模块所有"当日"口径均按 71s 采样近似。
 """
 import json
+import re
 import time
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 
 # ---------------------------------------------------------------- 参数（唯一真源：v1.4 §1）
 # §1.1 环境闸门
@@ -112,32 +113,92 @@ def fetch_market_overview():
     """全市场概览：指数涨跌幅、上涨/下跌家数、成交额、涨停/跌停家数。
 
     数据源：
-      - 东财 push2 ulist.np：f3 涨跌幅、f6 成交额、f104 上涨家数、f105 下跌家数
-      - tushare limit_list_d：涨停池 / 跌停池（U / Z）
+      - 腾讯 qt.gtimg.cn：指数收盘/涨跌幅（主源，2026-12-04 起）
+      - 东财 push2 ulist.np：成交额、上涨/下跌家数（可选，返 0 时视为无效）
+      - tushare limit_list_d：涨停池 / 跌停池（U / Z）；返空时回退东财 push2ex
     取数失败返回 {}（调用方必须放行，不能因数据源故障误拒）。
+
+    2026-12-04 P0 修复（东财指数接口返 0 → 环境闸门误判）：
+      东财 push2 ulist.np 的 f3(涨跌幅)/f104(上涨家数)/f105(下跌家数)/f6(成交额)
+      实测全部返回 0（f2 收盘价正常），导致：
+        · 指数涨跌幅 = 0.00% → E1(≤-3%) 永不触发；
+        · 上涨家数 = 0 → C1 误判「weak / K=0.6 / 总仓上限 40%」；
+      修复：指数涨跌幅改用腾讯 qt.gtimg.cn（与执行器 fetch_quotes 同源），
+            东财字段仅在非 0 时采信。
     """
     def _producer():
         out = {}
+        # ---- 指数：腾讯 qt.gtimg.cn（主源）----
+        # ⚠️ 涨跌幅必须用 (close - prev_close)/prev_close 自算：
+        #    腾讯 parts[32] 是「涨跌幅」字段，但盘前（集合竞价前）该字段会退化成
+        #    0.00 / -0.00，且 parts[31] 才是涨跌额。直接读 parts[32] 会拿到
+        #    「指数 0.00%」→ E1(≤-3%) 永不触发、C1 强弱分级判断错。
+        try:
+            req = urllib.request.Request(
+                'https://qt.gtimg.cn/q=sh000001,sz399001,sz399006,sh000300',
+                headers={'User-Agent': 'Mozilla/5.0'})
+            raw = urllib.request.urlopen(req, timeout=12).read().decode('gbk', errors='replace')
+            for line in raw.strip().split('\n'):
+                m = re.search(r'v_(\w+)="([^"]+)"', line)
+                if not m:
+                    continue
+                parts = m.group(2).split('~')
+                if len(parts) < 40:
+                    continue
+                code = m.group(1)[2:]
+                try:
+                    close = float(parts[3])
+                    prev = float(parts[4])
+                    if close <= 0 or prev <= 0:
+                        continue
+                    out[code] = {
+                        'close': close,
+                        'prev_close': prev,
+                        'pct': (close - prev) / prev * 100.0,
+                        'quote_time': parts[30],
+                    }
+                except (ValueError, IndexError):
+                    continue
+            out['_index_source'] = 'tencent qt.gtimg.cn'
+        except Exception:
+            pass
+        # ---- 东财：上涨家数 / 下跌家数（可选，仅采信严格大于 0 的值）----
+        # 说明：东财 push2 指数接口实测 f3/f6/f104/f105 常返 0 或上一交易日陈值，
+        #      故**不再用于指数涨跌幅**；这里只取上涨/下跌家数，且必须 > 0 才采信。
+        #      取不到就留 None → C1 跳过强弱分级，保持 normal(K=1.0)，不做误判。
         try:
             url = ('http://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2'
-                   '&secids=1.000001,0.399001,0.399006,1.000300'
-                   '&fields=f2,f3,f6,f12,f104,f105')
+                   '&secids=1.000001'
+                   '&fields=f12,f104,f105')
             req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
             j = json.loads(urllib.request.urlopen(req, timeout=15).read().decode())
             for it in ((j.get('data') or {}).get('diff') or []):
                 code = it.get('f12')
                 if not code:
                     continue
-                out[code] = {
-                    'close': it.get('f2'),
-                    'pct': it.get('f3'),
-                    'amount': it.get('f6'),        # 元
-                    'up_stocks': it.get('f104'),
-                    'down_stocks': it.get('f105'),
-                }
+                tgt = out.setdefault(code, {})
+                if it.get('f104') and it.get('f104') > 0:
+                    tgt['up_stocks'] = it.get('f104')
+                if it.get('f105') and it.get('f105') > 0:
+                    tgt['down_stocks'] = it.get('f105')
         except Exception:
             pass
-        # 涨停/跌停家数（tushare）
+        # 涨停/跌停家数
+        #
+        # 2026-12-04 P0 修复（tushare key 失效导致 E4 误触发 → 硬禁全部开仓）：
+        #   tushare limit_list_d 自 2026-12-04 起近 6 日全部返空（实测 len=0），
+        #   导致 _limit_up 恒为 0 → C1/E4 判定「涨停仅 0 家 且指数下跌」→ 环境 risk 级，
+        #   **硬禁全部新开仓**（11/30、12/01、12/02、12/03 连续 4 个交易日）。
+        #   但实际市况正常：12/03 全市场 91 只涨停、上涨 3533 家、中位 +0.55%。
+        #   → 纯数据源失效造成的误杀，不是行情判断。
+        #   修复：tushare 返空时回退东方财富 push2ex 涨停/跌停池
+        #        （与 morning_data_collect.py 的兜底源保持一致）。
+        #   ⚠️ 东财 getTopicZTPool 的 date 参数生效，但响应体 qdate 恒等于服务器当天
+        #      （实测请求 20261127 也返回 qdate=20261204），不可信 →
+        #      交易日必须取「请求的 date」，不能用 qdate。
+        #      盘前 date=今天 → 返回 0 只（正确，此时确实还没涨停）。
+        lu = ld = None
+        lu_date = ld_date = None
         try:
             import sys as _sys, os as _os
             _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
@@ -147,11 +208,55 @@ def fetch_market_overview():
             df = cli.limit_list_d(trade_date=d)
             if df is not None and len(df):
                 vc = df['limit'].value_counts().to_dict()
-                out['_limit_up'] = int(vc.get('U', 0))
-                out['_limit_down'] = int(vc.get('Z', 0))
-                out['_limit_date'] = d
+                lu = int(vc.get('U', 0))
+                ld = int(vc.get('Z', 0))
+                lu_date = ld_date = d
+                out['_limit_source'] = 'tushare limit_list_d'
         except Exception:
             pass
+
+        # tushare 不可用 / 返空 → 东方财富 push2ex 兜底
+        if lu is None:
+            try:
+                _H = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+                      'Referer': 'https://quote.eastmoney.com/'}
+
+                def _zt_count(topic, d):
+                    # ⚠️ sort 参数是必需的：实测去掉 sort=fbt:asc → 东财返回 0 只（静默假空）。
+                    #   涨停池 sort=fbt:asc（首次封板时间升序），跌停池 sort=fund:asc（封单额降序）。
+                    _sort = 'fbt%3Aasc' if topic == 'getTopicZTPool' else 'fund%3Aasc'
+                    url = ('https://push2ex.eastmoney.com/' + topic
+                           + '?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt'
+                           + f'&Pageindex=0&pagesize=800&sort={_sort}&date={d}')
+                    req = urllib.request.Request(url, headers=_H)
+                    raw = urllib.request.urlopen(req, timeout=15).read().decode()
+                    pool = ((json.loads(raw).get('data') or {}).get('pool') or [])
+                    return len(pool)
+
+                today = datetime.now().strftime('%Y%m%d')
+                # 涨停：盘前当日池为空属正常 → 回溯到最近有数据的交易日
+                for back in range(0, 6):
+                    d = (datetime.now() - timedelta(days=back)).strftime('%Y%m%d')
+                    n = _zt_count('getTopicZTPool', d)
+                    if n:
+                        lu, lu_date = n, d
+                        break
+                # 跌停：同样回溯
+                for back in range(0, 6):
+                    d = (datetime.now() - timedelta(days=back)).strftime('%Y%m%d')
+                    n = _zt_count('getTopicDTPool', d)
+                    if n:
+                        ld, ld_date = n, d
+                        break
+                if lu is not None:
+                    out['_limit_source'] = 'eastmoney push2ex'
+                    out['_limit_up'] = lu
+                    out['_limit_down'] = ld if ld is not None else 0
+                    out['_limit_date'] = lu_date
+                    out['_limit_down_date'] = ld_date
+                    out['_limit_is_today'] = (lu_date == today)
+            except Exception:
+                pass
         return out
     return _cached('mkt_overview', _producer, 300)
 

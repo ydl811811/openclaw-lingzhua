@@ -16,23 +16,39 @@ a2a_send.py — 玲珑股票交易系统 · 灵爪↔龙爪 A2A 通信封装
 """
 import argparse
 import json
+import os
 import sys
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
-CFG = Path.home() / '.openclaw' / 'openclaw.json'
+def _resolve_cfg() -> Path:
+    """定位 openclaw.json：优先 OPENCLAW_STATE_DIR，再 /vol2 实路径，最后 HOME。"""
+    cands = []
+    env = os.environ.get('OPENCLAW_STATE_DIR', '').strip()
+    if env:
+        cands.append(Path(env) / 'openclaw.json')
+    cands.append(Path('/vol2/YDL/.openclaw/openclaw.json'))
+    cands.append(Path.home() / '.openclaw' / 'openclaw.json')
+    for c in cands:
+        if c.is_file():
+            return c
+    return cands[-1]
+
+
+CFG = _resolve_cfg()
 PEER = 'longclaw'
 
 
-def load_peer():
+def load_peer(peer_name=None):
+    name = peer_name or PEER
     d = json.loads(CFG.read_text(encoding='utf-8'))
     a2a = (d.get('channels') or {}).get('a2a') or {}
     peers = a2a.get('peers') or {}
-    if PEER not in peers:
-        raise SystemExit('✗ config 里没有 peers.' + PEER)
-    p = peers[PEER]
+    if name not in peers:
+        raise SystemExit(f'✗ config 里没有 peers.{name}；可用: {list(peers.keys())}')
+    p = peers[name]
     base = (p.get('url') or '').rsplit('/a2a/v1', 1)[0]
     return {
         'url': p.get('url'),
@@ -85,8 +101,11 @@ def cmd_send(args, cfg):
         print(reply)
         return
     print('  等待回复...')
-    for _ in range(40):
-        time.sleep(3)
+    # 轮询预算要覆盖对端真实处理时长（此前 120s 预算导致长任务被误判为超时）。
+    # 800s 与对端 Hermes 900s 客户端超时对齐，留出余量。
+    deadline = time.time() + 800
+    while time.time() < deadline:
+        time.sleep(5)
         t = (rpc('GetTask', {'id': tid}, 'poll', cfg['url'], cfg['outbound_token']).get('result') or {})
         st = ((t.get('status') or {}).get('state')) or '?'
         if st != 'TASK_STATE_WORKING':
@@ -98,7 +117,7 @@ def cmd_send(args, cfg):
             else:
                 print(json.dumps(t, ensure_ascii=False, indent=2)[:2000])
             return
-    print('  (超时，仍在 WORKING)')
+    print('  (超时，仍在 WORKING) — task_id =', tid, '可用 poll 复查')
 
 
 def cmd_poll(args, cfg):
@@ -150,11 +169,19 @@ def main():
     ap.add_argument('cmd', choices=['send', 'poll', 'card', 'ping'])
     ap.add_argument('text', nargs='*')
     ap.add_argument('--async', dest='async_mode', action='store_true')
+    ap.add_argument('--file', dest='msg_file', default=None,
+                    help='从文件读取正文（长文本/含特殊字符时必用）')
+    ap.add_argument('--peer', dest='peer', default=None,
+                    help='对端名（默认 longclaw=worker 通道；longclaw-main=默认通道）')
     args = ap.parse_args()
-    cfg = load_peer()
+    cfg = load_peer(args.peer)
     if args.cmd == 'send':
-        args.text = ' '.join(args.text)
-        if not args.text:
+        if args.msg_file:
+            with open(args.msg_file, encoding='utf-8') as f:
+                args.text = f.read()
+        else:
+            args.text = ' '.join(args.text)
+        if not args.text or not args.text.strip():
             raise SystemExit('✗ 消息内容为空')
         cmd_send(args, cfg)
     elif args.cmd == 'poll':

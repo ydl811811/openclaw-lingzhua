@@ -3,9 +3,9 @@
 # 执行时间：每个交易日 08:25
 # 功能：系统检查 + 启动监控
 
-SCRIPT_DIR="/home/YDL/.openclaw/workspace/scripts"
-STATUS_FILE="/home/YDL/.openclaw/workspace/claw-communication/status/today.md"
-LOG_FILE="/home/YDL/.openclaw/workspace/logs/trading_day_$(date +%Y%m%d).log"
+SCRIPT_DIR="/vol2/YDL/.openclaw/workspace/scripts"
+STATUS_FILE="/vol2/YDL/.openclaw/workspace/claw-communication/status/today.md"
+LOG_FILE="/vol2/YDL/.openclaw/workspace/logs/trading_day_$(date +%Y%m%d).log"
 
 echo "🚀 A股突击计划启动" | tee -a "$LOG_FILE"
 echo "时间: $(date '+%Y-%m-%d %H:%M:%S')" | tee -a "$LOG_FILE"
@@ -26,7 +26,7 @@ fi
 
 # 1.2 检查通信
 echo "   检查通信通道..." | tee -a "$LOG_FILE"
-if [ -d "/home/YDL/.openclaw/workspace/claw-communication/inbox/" ]; then
+if [ -d "/vol2/YDL/.openclaw/workspace/claw-communication/inbox/" ]; then
     echo "   ✅ 收件箱目录存在" | tee -a "$LOG_FILE"
 else
     echo "   ❌ 收件箱目录不存在！" | tee -a "$LOG_FILE"

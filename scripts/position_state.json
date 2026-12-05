@@ -9,6 +9,16 @@
       "triggered_date": "2026-08-07",
       "triggered_price": 1.221,
       "note": "已挂单/已处理，不再重复预警"
+    },
+    "512690": {
+      "triggered_date": "2026-12-01",
+      "triggered_price": 0.44,
+      "note": "已挂单/已处理，不再重复预警"
+    },
+    "512690:tp2": {
+      "triggered_date": "2026-12-02",
+      "triggered_price": 0.45,
+      "note": "已挂单/已处理，不再重复预警"
     }
   },
   "profit_taking_done": {
@@ -34,5 +44,5 @@
     }
   },
   "recovery_done": {},
-  "updated_at": "2026-09-02 15:00:53"
+  "updated_at": "2026-12-04 14:56:25"
 }

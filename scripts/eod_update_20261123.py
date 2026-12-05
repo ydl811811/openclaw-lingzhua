@@ -7,7 +7,7 @@
 """
 import json, pathlib, datetime
 
-BASE = pathlib.Path("/home/YDL/.openclaw/workspace/a_stock_plan/simulated")
+BASE = pathlib.Path("/vol2/YDL/.openclaw/workspace/a_stock_plan/simulated")
 POS = BASE / "positions.json"
 
 # 2026-11-23 收盘权威数据（三源一致：腾讯 qt.gtimg.cn / 新浪 hq.sinajs.cn / 东财 push2）

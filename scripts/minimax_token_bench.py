@@ -26,8 +26,8 @@ import time
 import urllib.request
 from datetime import datetime
 
-CONFIG = "/home/YDL/.openclaw/openclaw.json"
-OUT_DIR = "/home/YDL/.openclaw/workspace/reports/minimax_bench"
+CONFIG = "/vol2/YDL/.openclaw/openclaw.json"
+OUT_DIR = "/vol2/YDL/.openclaw/workspace/reports/minimax_bench"
 BASE = "https://api.minimaxi.com/v1/chat/completions"
 MODELS = ["MiniMax-M3", "MiniMax-M3.1-Flash", "MiniMax-M3.1-Flash-Preview"]
 CONTROL = "MiniMax-M2.7"   # 非推理型对照组

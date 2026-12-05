@@ -80,7 +80,7 @@ def tushare_hsgt(trade_date_compact):
     返回: {'hgt_wan':.., 'sgt_wan':.., 'north_wan':.., 'south_wan':..}
     """
     import sys
-    sys.path.insert(0, "/home/YDL/.openclaw/workspace/scripts")
+    sys.path.insert(0, "/vol2/YDL/.openclaw/workspace/scripts")
     from tushare_client import TushareClient
     df = TushareClient().moneyflow_hsgt(trade_date=trade_date_compact)
     if df is None or df.empty:
@@ -170,4 +170,14 @@ if __name__ == "__main__":
     import sys
     d = sys.argv[1] if len(sys.argv) > 1 else "2026-11-25"
     r = verified_hsgt(d)
-    print(json.dumps(r, ensure_ascii=False, indent=2))
+    # 2026-12-04：默认摘要输出，--json 才打印全量（供程序解析时用 --json）
+    if '--json' in sys.argv:
+        print(json.dumps(r, ensure_ascii=False, indent=2))
+    else:
+        print(f'[HSGT] {d} ok={r.get("ok")} source={r.get("source")}')
+        print(f'[FLOW] north_deal={r.get("north_deal_yi")}亿 sh={r.get("sh_deal_yi")}亿 '
+              f'sz={r.get("sz_deal_yi")}亿 south_net={r.get("south_net_yi")}亿')
+        note = (r.get('conflict') or {}).get('note')
+        if note:
+            print(f'[NOTE] {note}')
+        print('[TIP] 需要完整 JSON 请加 --json')

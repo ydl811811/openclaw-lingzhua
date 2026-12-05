@@ -36,7 +36,7 @@ from collections import defaultdict
 
 import numpy as np
 
-WORKSPACE = "/home/YDL/.openclaw/workspace"
+WORKSPACE = "/vol2/YDL/.openclaw/workspace"
 CACHE_DIR = f"{WORKSPACE}/cache_temp/tushare_replay"
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 

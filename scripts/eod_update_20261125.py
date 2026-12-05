@@ -4,7 +4,7 @@ import json, pathlib, datetime, sys, os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from quote_unified import fetch_verified
 
-BASE = pathlib.Path("/home/YDL/.openclaw/workspace/a_stock_plan/simulated")
+BASE = pathlib.Path("/vol2/YDL/.openclaw/workspace/a_stock_plan/simulated")
 POS = BASE / "positions.json"
 d = json.loads(POS.read_text(encoding="utf-8"))
 

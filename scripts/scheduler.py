@@ -11,7 +11,7 @@ import time
 import json
 from datetime import datetime
 
-WORKSPACE = "/home/YDL/.openclaw/workspace"
+WORKSPACE = "/vol2/YDL/.openclaw/workspace"
 QUEUE_DIR = f"{WORKSPACE}/claw-communication/inbox"
 LOG_FILE = f"{WORKSPACE}/logs/scheduler.log"
 MARKER_FILE = f"{WORKSPACE}/logs/scheduler_markers.json"

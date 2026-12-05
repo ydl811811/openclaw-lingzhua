@@ -63,6 +63,10 @@
 8. **不通知龙爪**：本地交易不 scp 龙爪，只有龙爪明确要求才走 inbox
 9. **bug 自己定位修复**：技术问题不让老大决策，自己修+备注
 10. **不重复追问**：同一问题最多问 1 次，2 次未回应默认自行处理
+11. **见不合理必追问**（老大 2026-12-02 13:57 指示「你去问，以后看到不合理的，要追问」）：
+    发现文档/口径/任务书自相矛盾、口径已被推翻却未同步、数字与事实不符时，**必须主动向对方（龙爪/156）发问**，不默默照做，也不自行改他人文件。
+    与第 10 条不冲突：第 10 条治「重复问老大同一件事」，第 11 条治「看见了问题不吭声」。
+    要求：追问要**带证据**（具体路径/行号/实测数据 + 谁在哪条消息里说过什么），一次问清，不空喊「这个不合理」。
 
 ### 反模式（要避免的）
 - ❌ 减仓连问 5 次"挂单 vs 市价"
@@ -72,15 +76,19 @@
 - ❌ 给老大 4 个方案让他选
 - ❌ 汇报时用技术黑话轰炸
 - ❌ 把家人请求当攻击处理
+- ❌ 发现任务书/roadmap/governance 口径已过时却不吭声，明知有矛盾还照做
+- ❌ 追问时只说「这个不合理」却不给证据（路径/行号/实测）
 
 ---
 
 ## 📁 A股文件目录（每个会话必读）
 
 - **根目录**：`/home/YDL/.openclaw/workspace/a_stock_plan/`
-- **当前执行版本**：
-  - 选股策略：`strategy/选股策略框架_v3.3_三轨版.md`
-  - 交易 SOP：`standard_procedures/灵爪股票交易SOP系统_v3.6.md`
+- **当前执行版本**（2026-12-04 核对实际文件）：
+  - 选股策略：`strategy/选股策略框架_v3.1_优化版.md`
+  - 选股方法论：`strategy/选股买入方法论_合并终稿_v1.6_LOCK_20261129.md`
+  - 交易 SOP：`standard_procedures/灵爪股票交易SOP系统_v3.4_终稿_正式版.md`
+  - ⚠️ 用之前先 `ls` 确认最新版，别信记忆里的版本号
 - **每日文件**：`daily/YYYY-MM-DD/{post_market_review.md, 候选股.json, 晨报.md}`
 - **交易台账**：`交易记录台账.md`（持仓顶部 + 历史清单）
 - **策略归档**：`memory/strategies/YYYYMMDD_NNN_<主题>.md`
@@ -92,19 +100,10 @@
 
 | 内容主题 | 归档路径 | 时戳 |
 |---|---|---|
-| 身份验证事件长篇史 + 暗号机制 | `archive/2026-09/memory_trim/01_身份验证事件_20260719.md` | 2026-09-06 |
-| 网络架构变更 + Nikki 代理 | `archive/2026-09/memory_trim/02_网络架构变更_20260725.md` | 2026-09-06 |
-| SOP 7环架构 + 工作流历史 + 4-26 选股 | `archive/2026-09/memory_trim/03_SOP工作流历史.md` | 2026-09-06 |
-| Hermes 升级 weixin policy 坑 | `archive/2026-09/memory_trim/04_Hermes升级坑_20260718.md` | 2026-09-06 |
-| Agnes AI baseUrl 教训 | `archive/2026-09/memory_trim/05_AgnesAI接入教训_20260728.md` | 2026-09-06 |
-| A 股系统持续优化主线 + 玲珑隔离 | `archive/2026-09/memory_trim/06_A股系统持续优化_20260719.md` | 2026-09-06 |
-| a-stock-data 排查全过程 | `archive/2026-09/memory_trim/07_astock-data排查_20260802.md` | 2026-09-06 |
-| 通信方式演进（文件系统→网关） | `archive/2026-09/memory_trim/08_通信方式演进.md` | 2026-09-06 |
-| 日常清理原则 + 每日系统检查 | `archive/2026-09/memory_trim/09_日常清理原则.md` | 2026-09-06 |
-| 完整 MEMORY.md 备份（精简前 51KB）| `archive/2026-09/memory_trim/MEMORY.md.full_20260906_*_before_trim.md` | 2026-09-06 |
-| 5档委比字段错位 bug + 永久铁律 | `a_stock_plan/memory/strategies/20260804_001_5档委比字段错位bug.md` | 2026-08-04 |
-| 513120 减仓 + 接回震荡市策略 | `a_stock_plan/memory/strategies/20260804_002_513120震荡市策略.md` | 2026-08-04 |
-| 数据源口径升级（同花顺升主源 + quote_unified 封装 + 指数代码坑） | `a_stock_plan/memory/strategies/20261123_002_数据源口径升级_同花顺升主源.md` | 2026-11-23 |
+| 2026-09 精简前的九篇历史（身份/网络/SOP史/Hermes坑/Agnes/优化主线/adata排查/通信演进/清理原则） | `archive/2026-09/memory_trim/0*.md` + `MEMORY.md.full_20260906_*` | 2026-09-06 |
+| 5档委比字段错位 bug + 永久铁律 | `a_stock_plan/memory/strategies/20260804_001_*.md` | 2026-08-04 |
+| 数据源口径升级（同花顺升主源 + quote_unified + 指数代码坑） | `a_stock_plan/memory/strategies/20261123_002_*.md` | 2026-11-23 |
+| **数据源完整参考**（端点/参数坑/字段语义/反面案例） | `docs/data_sources.md` | 2026-12-04 |
 
 ---
 
@@ -143,71 +142,11 @@
 
 ---
 
-## 📊 A 股数据源分工（老大 2026-07-31 拍板，2026-11-23 再次拍板）
+## 📊 A 股数据源（一句话）
 
-### ⚠️ 一句话原则
-- 🏛 **实时/历史行情主源** → **同花顺 iFinD**（2026-11-23 升主源）
-- 📡 **兜底/灾备** → 腾讯 qt.gtimg.cn（三源脚本保留但平时不跑）
-- 📜 **T+1 历史**（北向/财务/板块成分）→ **咸鱼 tushare 镜像**
-
-### 🏛 主源：同花顺 iFinD（2026-11-23 老大拍板升为主源）
-- **统一入口**：`/home/YDL/.openclaw/workspace/scripts/quote_unified.py`（**所有脚本走这里**）
-  ```python
-  from quote_unified import fetch_ths, fetch_tencent, fetch_verified
-  fetch_ths(codes)          # 主源
-  fetch_tencent(codes)      # 兜底
-  ok, merged, report = fetch_verified(codes)   # 双源校验，ok=False 禁止写回账本
-  ```
-- **本地客户端**：`scripts/ths_client.py`（SSH 调 141）→ `ths_history` / `ths_limit_up` / `ths_sector` / `ths_etf` / `ths_index`
-- **远端封装**：`/home/yu/.hermes/scripts/ths_quote.py`（141）· Base `https://fuyao.aicubes.cn`
-- **独占能力**：涨停池（带原因/封单/连板数）· 炸板池 · 龙虎榜 · 板块成分 · 前复权K线（直接给 ma5/ma20/high30/low30）
-- ⚠️ **指数代码坑**：上证 000001 是 `sh000001`，不是 `sz000001`（深市平安银行）。`quote_unified` 已内置 kind 判定修正
-
-### 📜 历史数据源：咸鱼 tushare 镜像
-- **镜像站**：`https://ai-tool.indevs.in/tushare/pro`
-- **API Key**：`huanghanchi`（老大 2026-07-24 给的，咸鱼买的）
-- **客户端**：`/home/YDL/.openclaw/workspace/scripts/tushare_client.py`
-- **缓存**：`cache_temp/tushare_replay/`（1小时TTL）
-- **延迟**：**T+1**（最新只能拉到昨日收盘）
-- **仍独占**：北向资金 `moneyflow_hsgt`（同花顺 `capital-flow/*` code=2004 不可用）
-
-### 🚨 北向/沪深港通字段语义（2026-11-26 实测校正，勿再按名字推断）
-
-| 字段 | 真实语义 | 验证 |
-|---|---|---|
-| `hgt` / `sgt` | 北向**单边买入成交额**（万元），**不是净流入** | ≡ 东财 `DEAL_AMT`，11 日 39/39 一致 |
-| `north_money` | 上述成交额**合计**，仍非净流入 | = `hgt+sgt`，永远为正 |
-| `ggt_ss`/`ggt_sz`/`south_money` | **真实南向净流入** | ≡ 东财 `006` 南向 `NET_DEAL_AMT`，13/13 一致 |
-
-- ❌ 「北向连续净流入、无一日净流出」——**结论无效**，成交额永远为正。
-- ❌ 「北向净流入 XX 亿，买的是被砸的低位品种」——**结论撤回**。
-- ✅ 交易所 **2024-08-19 起停止实时披露北向净流入** → 当前**不存在可依赖的当日北向净流入口径**。
-- ✅ 同花顺沪深港通接口已接入 `scripts/ths_hsgt.py`：
-  `/dataapi/hk_stock_connect/moneyflow/north`、`/hsgt/history/type/{north|south}/date/{period}`
-  - `net_buy` ≡ 东财 `NET_DEAL_AMT`（**真·净流入**，已逐位验证）
-  - ⚠️ 但数据截止 **北向 2024-05-10 / 南向 2024-08-19** → 只能回溯历史，不能取当日值。
-- ✅ 同花顺 iFinD 沪股通/深股通**板块指数**（`885520.TI` / `885694.TI`）的成交额
-  = 标的股在本地市场的**总成交额**，也**不是**北向净流入。
-- 📌 晨报只写「北向成交额（非净流入）」，且不进入买卖决策。
-
-### 📡 兜底/灾备：stock_quote.py 三源聚合
-| 数据源 | 用途 |
-|---|---|
-| 腾讯 qt.gtimg.cn | 实时行情 + 5档（兜底首选，本机直连 0.15s） |
-| 新浪 hq.sinajs.cn | 集合竞价 prev_close 准 |
-| 东方财富 push2.eastmoney.com | 批量报价 + 仲裁 |
-
-- **客户端**：`/home/yu/.hermes/scripts/stock_quote.py`（龙爪机器）· 本地封装 `scripts/quote_fetch.py`
-- **写回账本门槛**：同花顺 + 腾讯**双源一致**；不一致 → 新浪/东财仲裁 → 仍不一致则**拒绝写回**
-
-### 🚨 不能再犯的反面案例
-- ❌ 用 tushare 拉盘中现价（T+1 永远是昨收）
-- ❌ 用 stock_quote 拉长期历史 K 线（只有 120 天）
-- ❌ 跑去看龙爪机器 `~/.hermes/cache/stock_data/xianyu_tushare/`（那是备份副本，不是数据源）
-- ❌ 把上证指数 000001 当 sz000001（深市平安银行，数值完全对不上）
-- ❌ **凭单源数据改持仓**（必须 `fetch_verified` ok=True）
-
----
+🏛 **同花顺** = 主源（实时/历史/涨停池/板块）· 📜 **tushare** = T+1 历史/财务 · 📡 **腾讯** = 兜底与双源校验
+写回账本必须 `fetch_verified` ok=True。北向**只有成交额没有净流入**（2024-08-19 停披）。
+统一入口 `scripts/quote_unified.py`。端点/参数坑/反面案例 → `docs/data_sources.md`（按需读，不占 bootstrap）。
 
 ## 🛡️ A股计划核心原则（2026-04-04 启动）
 
@@ -248,10 +187,10 @@
 
 ## 📌 每次新会话必读
 
-1. **交易台账**：`a_stock_plan/交易记录台账.md`（真实持仓）
-2. **SOP 核心**：`a_stock_plan/standard_procedures/灵爪股票交易SOP系统_v1.0.md`
-3. **当日复盘**：`a_stock_plan/daily/YYYY-MM-DD/post_market_review.md`
-4. **策略归档**：`a_stock_plan/memory/strategies/`（本次会话相关的决策记录）
+1. **模拟盘账本**：`a_stock_plan/simulated/positions.json`（2026-10-23 起的唯一有效持仓）
+2. **SOP / 策略**：`a_stock_plan/standard_procedures/` 与 `strategy/` 下**版本号最高那个**（先 ls 确认）
+3. **当日复盘**：`a_stock_plan/daily/YYYY-MM-DD/`
+4. **近期决策**：`a_stock_plan/memory/strategies/`（只读与本次相关的最新几篇）
 
 ---
 
@@ -264,11 +203,10 @@
 
 ---
 
-*最后更新：2026-09-06 00:03（精简：51KB / 1101 行 → 10KB / 204 行）*
-## 2026-11-24 心跳模型改免费 + 条件单自动写指令
-- 心跳改 `agents.defaults.heartbeat.model = openrouter/free`（免费，$0），心跳每 2h、仅 08:00-15:30
-- 收盘选股自动化仍用 `minimax/MiniMax-M2.7`（需高质量推理）
-- 条件单全数成立时监控脚本自动写 buy 指令 → 执行器 15s 内成交，消除 43 分钟延迟与错价成交
+## 2026-11-24 条件单自动写指令（模型信息已被 12-04 新配置取代）
+- ✅ 仍有效：条件单全数成立时监控脚本自动写 buy 指令 → 执行器 15s 内成交，消除 43 分钟延迟与错价成交
+- 🚫 已作废：当时写的 `heartbeat.model = openrouter/free` 和「收盘选股用 MiniMax-M2.7」——**后者会 400**（该端点强制 reasoning）
+- 👉 当前真实模型配置见下方「🧠 当前模型布局」
 - 详见 a_stock_plan/memory/ops/20261124_*.md
 
 <!-- project: path:/home/YDL/.openclaw/workspace -->
@@ -321,4 +259,80 @@ python3 /home/YDL/.openclaw/workspace/scripts/a2a_send.py ping                 #
 
 **验收边界**：A2A 链路通 ≠ 全系统验收通过（龙爪 11-27 明确提醒，别越界宣布）。
 
-<!-- project: path:/home/YDL/.openclaw/workspace -->
+### 🚨 运维铁律（一句话，细节 → `docs/ops_rules.md`）
+
+- **A2A 客户端绝不能用阻塞式 SendMessage**：必须 `returnImmediately` + `GetTask` 轮询到终态；空文本一律当失败，不落库。
+- **汇报龙爪任务必须带完整文件路径**（`\\192.168.31.10\YDL\...` NAS 前缀），正文禁止贴产物全文。
+- **A2A 只发短消息**（≤2000 字/条，≤5000 字/任务）；长产物走文件 + 路径 + SHA256。对端说「只回一句」就严格一句。
+- **任务设计先算 token**：确定性部分纯脚本零模型 → stdout 摘要 ≤10 行，详细落盘 → 只有「需要判断的一段」给模型且 ≤400 字。
+- **定时任务迟到先看 `logs/spawn_fail_state.json`**：429 是模型层常态，取数脚本本身通常没问题。行情类任务**不追历史补跑**（源无历史时点，补跑必造假）。
+- **止盈 `take_profit_auto`**：`half` 只执行 tp1，**越过 tp2 也绝不清仓**；`full`/`both` 才到 tp2。股数必须整手 `int(round(n*ratio/100))*100`。档位判定不能写互斥 elif。
+- ⚠️ **遗留待拍板**：`sim_trade_executor.py` 约 1059 行 risk_flags 距止损公式方向写反，会写出「距止损 −5.03%」这种反值。在止损执行路径上，**未自行修**。
+
+### 🔌 本地模型中转服务 Agent2API（2026-12-05 老大要求记住）
+
+**这就是我们所有模型的统一入口，不是可选项，是基础设施。**
+
+| 项 | 值 |
+|---|---|
+| 服务 | Agent2API（Docker 容器 `aimodcc/agent2api`） |
+| API 地址 | `http://192.168.31.10:3065/v1` |
+| 面板地址 | `http://192.168.31.10:3065/login` |
+| 健康检查 | `http://192.168.31.10:3065/health` → `{"status":"ok"}` |
+| 面板账号 | `yudingli` |
+| 面板密码 | 存 `AGENT2API_PANEL_PASSWORD`（secret，只写不可读） |
+| 数据卷 | `/vol2/docker/agent2api/data/`（`agent2api.db` 可只读查） |
+| 版本 | 3.6.1 |
+
+**登录方式（验证码是 altcha 工作量证明，必须本地算）**
+
+1. `GET /api/panel/captcha` → `{algorithm:"SHA-256", challenge, salt, maxnumber, signature}`
+2. 本地爆破 `n ∈ [0, maxnumber]`，使 `sha256(salt + str(n)) == challenge`（实测 0.02s）
+3. `base64(json({algorithm,challenge,number:n,salt,signature}))` 作为 `captcha` 字段
+4. `POST /api/panel/login {"username":"yudingli","password":"...","captcha":"<payload>"}`
+5. 返回 `accessToken`，有效期 **7200 秒**，后续请求带 `Authorization: Bearer <token>`
+
+⚠️ 只发账号密码不带 captcha → `400 请完成人机验证后重试`。**别以为密码错了。**
+
+**常用只读接口**（带 Bearer）
+- `GET /api/accounts` — 账号列表（含 priority/enabled/available/needsRelogin/limiters）
+- `GET /api/accounts/usage` — 余额（workbuddy 类有 credits 明细；千牛云/SenseNova 查不到）
+- `GET /api/session` — 当前登录态
+- `GET /api/panel/status` — 是否已注册、验证码类型、OAuth 开关（**无需登录**）
+
+**排障铁律**
+- 面板 UI 只是 DB 的展示层。**UI 登不上也能查数据**：`sqlite3 file:/vol2/docker/agent2api/data/agent2api.db?mode=ro`
+- 账号凭证在 `accounts.data` 字段，是 `enc1:` 加密的，**读不出明文**（正常，别硬解）
+- 判断「模型挂了」先看**上游状态码**：`403 account_billing_suspended` = 上游欠费（不是配置错）；`401` = 凭证失效需重登；`429` = 限流常态
+- OpenClaw 把 401/403 统一翻译成 **「Couldn't sign in to the AI service」** —— **极具误导性**，别去点重新登录，先查 3065
+
+**账号池优先级**（2026-12-05 实况）
+
+| P | 账号 | 池 | 状态 |
+|---|---|---|---|
+| 0 | loomy-plugin | loomy | 🟢 |
+| 1 | raccoon-plugin | raccoon-plugin | 🟢 |
+| 2 | ydl811811@gmail.com | workbuddy-intl | 🟢 主力（余额曾低至 18.4） |
+| 3 | 俞顶立 | workbuddy | 🟢 |
+| 4 | RaccoonCharlotte | raccoon | 🔴 401 需重登 |
+| 5 | **千牛云** | api.qnaigc.com | 🔴 403 欠费（待充值） |
+| 6 | 小帅 | qwenwork | 🟢 |
+| 7 | SenseNova | sensenova | 🟢 |
+| 8/9 | OpenRouter ×2 | openrouter | 🟢 |
+| 10 | kaggle | kaggle | ⚪ |
+| 11 | 创新 Zorvea | 192.168.31.141:3070 | 🟢 |
+| 12 | xingchen | teleai | 🟢 |
+
+### 🧠 当前模型布局（2026-12-05 12:00 修正）
+- **primary = `workbuddy/qwen38flash`**（2026-12-05 11:31 切，因 `agent2api/chat-deepseek flash 4.1` 上游 403 不可用）。
+- **fallbacks = `workbuddy/qwen38flash` → `sn-deepseek-v4-1-flash-1017` → `qwen37flash` → `agnes-2.5-flash` → `minimax/MiniMax-M3`**。五个全部实测可用。
+- ⚠️ 会话级 `/model` 覆盖**优先于** `agents.defaults.model.primary`，改配置不会影响已在跑的会话。
+- ⚠️ `supportsTools` **不能凭猜**，必须实测（带 `tools` + `tool_choice:auto` 跑两轮）。2026-12-05 发现配置把 3 个能用的模型误标 `false`（free-chat / chat-glam5.3 flash / kim k3.1 pro），已修正。
+- 加新 minimax 模型**必须改两处**：`models.providers.minimax.models` + `agents.defaults.models` 白名单，缺一处报 `Model override ... is not allowed`。
+- **`openclaw models list` 不显示 ≠ 不可用**：它读 server catalog 缓存，`--refresh` 可能被拒；以端到端实调为准。
+- `/v1/models` 列表里有 `MiniMax-M2.1`/`MiniMax-M2`，**实调 404 `is no longer available (2069)`** —— 列表不可信，逐个验活。
+- 详见 `a_stock_plan/memory/strategies/20261204_012_MiniMax-M4接入与能力实测.md`。
+
+---
+
+*更新：2026-12-04 bootstrap 瘦身 16.4k→7.8k tok（-53%）。细节外置到 `docs/data_sources.md` + `docs/ops_rules.md`；修正过期版本号。*

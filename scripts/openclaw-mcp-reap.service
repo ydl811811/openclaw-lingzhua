@@ -1,0 +1,11 @@
+[Unit]
+Description=OpenClaw 残留 MCP 子进程回收
+After=default.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/vol2/YDL/.openclaw/workspace
+ExecStart=/usr/bin/python3 /vol2/YDL/.openclaw/workspace/scripts/reap_stale_mcp.py --keep 3 --min-age 1800
+TimeoutStartSec=120
+StandardOutput=append:/vol2/YDL/.openclaw/workspace/logs/mcp_reap.log
+StandardError=append:/vol2/YDL/.openclaw/workspace/logs/mcp_reap.log

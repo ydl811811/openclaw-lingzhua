@@ -3,7 +3,7 @@
 定时任务处理器 - 由HEARTBEAT触发
 检查任务队列，发现任务时spawn子agent处理
 
-任务队列目录: /home/YDL/.openclaw/workspace/claw-communication/inbox/
+任务队列目录: /vol2/YDL/.openclaw/workspace/claw-communication/inbox/
 任务格式: task_<type>_<timestamp>.json
 
 处理流程:
@@ -17,7 +17,7 @@ import os
 import json
 from datetime import datetime
 
-WORKSPACE = "/home/YDL/.openclaw/workspace"
+WORKSPACE = "/vol2/YDL/.openclaw/workspace"
 QUEUE_DIR = f"{WORKSPACE}/claw-communication/inbox"
 LOG_FILE = f"{WORKSPACE}/logs/subagent_trigger.log"
 

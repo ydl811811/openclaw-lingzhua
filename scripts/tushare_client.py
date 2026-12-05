@@ -58,9 +58,9 @@ API_KEY_POOL = [
     "b64c6ee7023944c8e6502ce1e95b6c356d70027c14e74a7778720ce0",  # Key 2（2026-10-24 实测 403，保留备用）
 ]
 DEFAULT_API_KEY = os.environ.get("TUSHARE_RELAY_KEY") or API_KEY_POOL[0]
-CACHE_DIR = Path("/home/YDL/.openclaw/workspace/cache_temp/tushare_replay")
+CACHE_DIR = Path("/vol2/YDL/.openclaw/workspace/cache_temp/tushare_replay")
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
-LOG_FILE = Path("/home/YDL/.openclaw/workspace/logs/tushare_client.log")
+LOG_FILE = Path("/vol2/YDL/.openclaw/workspace/logs/tushare_client.log")
 
 # 请求限频：每秒最多 3 次
 RATE_LIMIT_INTERVAL = 0.4  # 秒

@@ -278,7 +278,7 @@ from pathlib import Path as _Path
 
 REBUY_POOL_FILE = _os.environ.get(
     "SIM_REBUY_POOL",
-    "/home/YDL/.openclaw/workspace/a_stock_plan/simulated/rebuy_pool.json")
+    "/vol2/YDL/.openclaw/workspace/a_stock_plan/simulated/rebuy_pool.json")
 
 DEFAULT_COOLDOWN_DAYS = {
     "closed_stop_loss": 2,   # 止损清仓：至少冷却 2 个交易日

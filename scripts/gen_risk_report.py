@@ -83,7 +83,7 @@ def finance_as_of():
     except Exception:
         return ''
 
-WORKSPACE = '/home/YDL/.openclaw/workspace'
+WORKSPACE = '/vol2/YDL/.openclaw/workspace'
 POSITIONS = f'{WORKSPACE}/a_stock_plan/simulated/positions.json'
 
 IDX = [('sh000001', '上证指数'), ('sz399001', '深证成指'),
@@ -144,6 +144,35 @@ def scheduler_pid():
         return None
 
 
+def _auto_trade_note():
+    """今日自动成交摘要（从 positions.json 与成交流水读）。
+
+    2026-12-04 新增：11:05 执行器自动减仓 8,000 份 512690 后，
+    风控报告只写「累计已实现 +392」却不解释来源，老大看不懂账。
+    """
+    try:
+        import glob
+        today = datetime.now().strftime('%Y-%m-%d')
+        done = []
+        for fp in glob.glob(os.path.join(WORKSPACE, 'a_stock_plan/simulated/trade_log_*.md')):
+            if today.replace('-', '') not in fp and today not in fp:
+                continue
+            done.append(os.path.basename(fp))
+        p = json.load(open(POSITIONS))
+        tp_done = []
+        for pos in p.get('positions', []):
+            for k in (pos.get('tp_done') or []):
+                tp_done.append(f"{pos['code']} {pos['name']} {k}")
+        bits = []
+        if tp_done:
+            bits.append('止盈档已执行: ' + ', '.join(tp_done))
+        if done:
+            bits.append('流水: ' + ', '.join(done[:3]))
+        return '；'.join(bits) if bits else '无'
+    except Exception as e:
+        return f'读取失败({e})'
+
+
 def _push_summary(rows, sr, cash, total_asset, total_return, pos_rate,
                   realized_pnl, market, date_compact, slot, path):
     """把风控结论推送到飞书。
@@ -164,9 +193,9 @@ def _push_summary(rows, sr, cash, total_asset, total_return, pos_rate,
     for r in rows:
         if '已触及' in r['hit_sl'] and '未' not in r['hit_sl']:
             alerts.append(f"🔴 {r['code']} {r['name']} 止损已触及（现价 {r['close']:.3f} / 止损 {r['sl']:.3f}）")
-        if '已触及' in r['tp1_hit']:
+        if '已触及' in r['tp1_hit'] or '待执行' in r['tp1_hit']:
             alerts.append(f"🟡 {r['code']} {r['name']} 止盈1 已触及（{r['tp1']}）")
-        if '已触及' in r['tp2_hit']:
+        if '已触及' in r['tp2_hit'] or '待执行' in r['tp2_hit']:
             alerts.append(f"🟡 {r['code']} {r['name']} 止盈2 已触及（{r['tp2']}）")
         if r['pct_pnl'] <= RISK_ALERT_LOSS_PCT:
             alerts.append(f"⚠️ {r['code']} {r['name']} 浮亏 {r['pct_pnl']:+.2f}%（阈值 {RISK_ALERT_LOSS_PCT}%）")
@@ -178,7 +207,10 @@ def _push_summary(rows, sr, cash, total_asset, total_return, pos_rate,
         return False, True, f'非预警且非当日最终批次（{slot} != {RISK_FINAL_SLOT}，daily 模式静默）'
 
     y, mo, d = date_compact[:4], date_compact[4:6], date_compact[6:8]
-    lines = [f"🛡️ 灵爪风控检查 — {y}-{mo}-{d}（{WEEKDAY[datetime.now().weekday()]}）{slot[:2]}:{slot[2:]} 批次", ""]
+    # 2026-12-04 修复：星期几必须按「报告所属交易日」算，不能按运行当天的星期。
+    # 此前跨日补跑时，报告日期是 12-03、运行日是 12-04，星期会写错（周四→周五）。
+    _wd = datetime.strptime(date_compact, '%Y%m%d').weekday()
+    lines = [f"🛡️ 灵爪风控检查 — {y}-{mo}-{d}（{WEEKDAY[_wd]}）{slot[:2]}:{slot[2:]} 批次", ""]
 
     if alerts:
         lines.append("【🚨 预警】")
@@ -262,6 +294,25 @@ def build(date_compact, slot, task_file_arg=None):
 
     market, verify = fetch_dual(codes=fetch_codes, verbose=True)
 
+    # 2026-12-03 fix: batch slot != actual sampling time.
+    # On delayed/re-run batches slot=1100 but quotes are post-close snapshots,
+    # yet the report claimed "11:00 intraday live" -> misleading. Label the real
+    # data timestamp from the feed itself; slot stays as batch id only.
+    _data_ts = ''
+    for _d in market.values():
+        if _d.get('ts'):
+            _data_ts = str(_d['ts']); break
+    _dt = ''
+    _mode = '盘中实时'
+    if len(_data_ts) >= 14 and _data_ts[:14].isdigit():
+        _dt = f'{_data_ts[0:4]}-{_data_ts[4:6]}-{_data_ts[6:8]} {_data_ts[8:10]}:{_data_ts[10:12]}:{_data_ts[12:14]}'
+        if _data_ts[8:10] >= '15':
+            _mode = '收盘快照'
+    elif _data_ts:
+        _dt = _data_ts
+    _dt_label = _dt if _dt else '采样时刻未知'
+    _sample_when = f'{_dt_label}（{_mode}）' if _dt else f'{now_str}（采样时刻未知）'
+
     # 持仓台账 md5 动态计算（此前硬编码，已与实际文件不一致）
     import hashlib
     with open(POSITIONS, 'rb') as _pf:
@@ -317,6 +368,36 @@ def build(date_compact, slot, task_file_arg=None):
         cost_mv = p['shares'] * p['cost']
         pnl = mv - cost_mv
         total_mv += mv
+        tp1 = p['take_profit_1']
+        tp2 = p['take_profit_2']
+        tp_mode = (p.get('take_profit_auto') or '')
+        tp_done = p.get('tp_done') or []
+
+        def _tp_state(tp, key):
+            """止盈档位状态：区分「已执行」「越线但不授权」「未触及」。
+
+            2026-12-04 修复：原实现只看 high >= tp 就标「🔴 已触及」，
+            不读 tp_done / take_profit_auto → 与执行器修好后的语义脱节：
+              · tp1 已在 11:05 实际减仓成交，报告仍标「已触及」像待办；
+              · tp2=0.45 在 half 模式下**永不执行**，却标红灯告警，
+                容易被误读为「马上要全清」。
+            现在按执行器同一套授权规则判定。
+            """
+            if tp is None:
+                return '未设置'
+            if key in tp_done:
+                return '✅ 已执行'
+            if not (high >= tp):
+                return '未触及'
+            # 已越线但未执行 → 看模式是否授权
+            if key == 'tp1':
+                ok = tp_mode in ('full', 'half', 'both', 'tp1')
+            else:  # tp2 清仓档
+                ok = tp_mode in ('full', 'both')
+            if ok:
+                return '🔴 越线待执行'
+            return '⛔ 越线但不授权'
+
         rows.append({
             'code': p['code'], 'name': p['name'], 'shares': p['shares'], 'cost': p['cost'],
             'close': close, 'mv': mv, 'pnl': pnl, 'pct_pnl': pnl / cost_mv * 100,
@@ -325,8 +406,10 @@ def build(date_compact, slot, task_file_arg=None):
             'sl': p['stop_loss'], 'tp1': p['take_profit_1'], 'tp2': p['take_profit_2'],
             'low': low, 'high': high, 'pct': md.get('pct', 0.0), 'prev': md.get('prev', 0.0),
             'open': md.get('open', close),
-            'tp1_hit': ('🔴 已触及' if p['take_profit_1'] and high >= p['take_profit_1'] else '未触及'),
-            'tp2_hit': ('🔴 已触及' if p['take_profit_2'] and high >= p['take_profit_2'] else ('未设置' if not p['take_profit_2'] else '未触及')),
+            'tp1_hit': _tp_state(tp1, 'tp1'),
+            'tp2_hit': _tp_state(tp2, 'tp2'),
+            'tp_mode': tp_mode,
+            'tp_done': tp_done,
         })
 
     total_asset = total_mv + cash
@@ -343,13 +426,13 @@ def build(date_compact, slot, task_file_arg=None):
                     f"**{r['dist_sl']:+.2f}%** | {r['shares']*(r['close']-r['sl']):+.0f}元 | "
                     f"{r['low']:.3f} | {r['hit_sl']} |\n")
         tp1_s = f"{r['tp1']}" if r['tp1'] is not None else '未设置'
-        tp1_p = f"+{(r['tp1']-r['close'])/r['close']*100:.2f}%" if r['tp1'] is not None else '—'
+        tp1_p = f"{(r['tp1']-r['close'])/r['close']*100:+.2f}%" if r['tp1'] is not None else '—'
         tp2_s = f"{r['tp2']}" if r['tp2'] is not None else '未设置'
-        tp2_p = f"+{(r['tp2']-r['close'])/r['close']*100:.2f}%" if r['tp2'] is not None else '—'
+        tp2_p = f"{(r['tp2']-r['close'])/r['close']*100:+.2f}%" if r['tp2'] is not None else '—'
         tp_rows += (f"| {r['code']} | {r['close']:.3f} | {tp1_s} | "
                     f"{tp1_p} | {tp2_s} | "
                     f"{tp2_p} | "
-                    f"{r['tp1_hit']} / {r['tp2_hit']} |\n")
+                    f"{r['tp1_hit']} / {r['tp2_hit']}（模式 `{r['tp_mode'] or 'off'}`） |\n")
         perf_rows += (f"| {r['code']} {r['name']} | {r['prev']:.3f} | {r['close']:.3f} | "
                       f"{r['pct']:+.2f}% | {r['pct_pnl']:+.2f}% | "
                       f"+{r['dist_sl']:.2f}% {r['hit_sl']} |\n")
@@ -533,7 +616,7 @@ def build(date_compact, slot, task_file_arg=None):
 | 任务文件 | `{task_name}` |
 | 队列入队时间 | {queued_str} CST |
 | 报告生成时刻 | **{now_str} CST**（{exec_note}） |
-| 数据采样时刻 | **{y}-{mo:02d}-{d:02d} {hour:02d}:{mi} 盘中实时**（腾讯+新浪双源） |
+| 数据采样时刻 | **{_sample_when}**（腾讯+新浪双源，源时间戳 {_data_ts}；批次编号 {slot}） |
 | 报告落盘路径 | `{WORKSPACE}/daily/{y}-{mo:02d}-{d:02d}/risk_check_{slot}.md` |
 | 执行说明 | {exec_note} |
 
@@ -564,7 +647,7 @@ def build(date_compact, slot, task_file_arg=None):
 
 ---
 
-## 3. 行情接口调用结果（盘中实时，双源核对）
+## 3. 行情接口调用结果（{_mode}，双源核对）
 
 **指数**
 
@@ -596,6 +679,7 @@ def build(date_compact, slot, task_file_arg=None):
 | **总收益率（实时重算）** | **{total_return:+.2f}%** |
 | **仓位比例** | **{pos_rate:.1f}%** |
 | 累计已实现盈亏 | {pos_data.get('realized_pnl', 0.0):,.2f} |
+| 今日自动成交 | {_auto_trade_note()} |
 
 ---
 
@@ -611,6 +695,11 @@ def build(date_compact, slot, task_file_arg=None):
 |------|------|-------|--------|-------|--------|------------------|
 {tp_rows}
 
+> 状态语义（与 `sim_trade_executor.py` 执行器同一套授权规则）：
+> `✅ 已执行` = 该档已成交（`tp_done` 有记录）；`🔴 越线待执行` = 已越线且模式授权；
+> `⛔ 越线但不授权` = 已越线但 `take_profit_auto` 不含该档 → **不会成交**；`未触及` = 未越线。
+> ⚠️ `half` 模式只执行 tp1，**tp2 永不执行**（老大 11-24 决策「0.45 清仓位未开自动」）。
+
 ---
 
 ## 6. 条件单对照
@@ -623,7 +712,7 @@ def build(date_compact, slot, task_file_arg=None):
 
 ## 7. 今日市场事实
 
-### 7.1 指数表现（{hour:02d}:{mi} 盘中）
+### 7.1 指数表现（{_dt_label}）
 
 | 指数 | 昨收 | 现价 | 涨跌幅 |
 |------|------|------|--------|

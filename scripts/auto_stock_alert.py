@@ -16,12 +16,12 @@ import re
 from datetime import datetime, timedelta, time as dtime
 
 PID_FILE = "/tmp/stock_monitor.pid"
-TRADING_LEDGER = "/home/YDL/.openclaw/workspace/a_stock_plan/交易记录台账.md"
+TRADING_LEDGER = "/vol2/YDL/.openclaw/workspace/a_stock_plan/交易记录台账.md"
 # 2026-11-28 Phase2 B10：持仓唯一账本改为模拟盘 positions.json
 # 改前：TRADING_LEDGER（交易记录台账.md）正则解析（易漏字段、且台账「当前持仓」段已标注清空）
 # 改后：SIM_POSITIONS（a_stock_plan/simulated/positions.json），台账仅作展示
-SIM_POSITIONS = "/home/YDL/.openclaw/workspace/a_stock_plan/simulated/positions.json"
-LOG_FILE = "/home/YDL/.openclaw/workspace/logs/stock_monitor.log"
+SIM_POSITIONS = "/vol2/YDL/.openclaw/workspace/a_stock_plan/simulated/positions.json"
+LOG_FILE = "/vol2/YDL/.openclaw/workspace/logs/stock_monitor.log"
 # 2026-11-28 Phase2 B9：轮询周期 30s → 15s（与 sim-risk-watcher 一致）
 POLL_INTERVAL = 300
 
@@ -283,7 +283,7 @@ def send_feishu(msg):
         print(f"  ❌ 飞书推送失败: {e}")
         return False
 
-SHAREBOX_PATH = "/home/YDL/.openclaw/workspace/claw-communication/sharebox/longzhua-box"
+SHAREBOX_PATH = "/vol2/YDL/.openclaw/workspace/claw-communication/sharebox/longzhua-box"
 
 def write_sharebox_alert(msg):
     """写文件到longzhua-box供龙爪读取"""

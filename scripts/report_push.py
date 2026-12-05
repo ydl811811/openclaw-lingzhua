@@ -33,7 +33,7 @@ import re
 import sys
 from datetime import datetime
 
-WORKSPACE = '/home/YDL/.openclaw/workspace'
+WORKSPACE = '/vol2/YDL/.openclaw/workspace'
 DAILY_DIR = f'{WORKSPACE}/a_stock_plan/daily'
 POSITIONS = f'{WORKSPACE}/a_stock_plan/simulated/positions.json'
 STATE_FILE = f'{WORKSPACE}/logs/report_push_state.json'

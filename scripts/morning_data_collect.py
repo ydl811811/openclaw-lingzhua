@@ -144,6 +144,45 @@ def collect_quote():
         out['available'] = bool(ok)
     except Exception as e:
         out['error'] = _err(e)
+    # 2026-12-04 新增：候选池标的当前价（双源校验）
+    # 晨报要逐条判断条件单/候选股区间，必须有「今天的价格」，
+    # 不能拿 11/27 评估 JSON 里的旧价当现价。
+    try:
+        from quote_fetch import fetch_dual
+        pool_codes = []
+        base = os.path.join(WORKSPACE, 'a_stock_plan/daily')
+        for cand_dir in sorted(os.listdir(base), reverse=True)[:12]:
+            dd = os.path.join(base, cand_dir)
+            if not os.path.isdir(dd):
+                continue
+            for f in sorted(os.listdir(dd)):
+                if f.startswith('候选股评估') and f.endswith('.json'):
+                    with open(os.path.join(dd, f), encoding='utf-8') as fh:
+                        for row in json.load(fh):
+                            c = str(row.get('code') or '')
+                            if len(c) == 6:
+                                pool_codes.append(('sh' if c[0] in '56' else 'sz') + c)
+                    break
+            if pool_codes:
+                break
+        if pool_codes:
+            merged2, verify2 = fetch_dual(pool_codes)
+            cq = {}
+            for c in pool_codes:
+                m = merged2.get(c)
+                if not m:
+                    continue
+                cq[c] = {'close': m.get('close'), 'prev': m.get('prev'),
+                         'open': m.get('open'), 'high': m.get('high'), 'low': m.get('low'),
+                         'pct': round(m.get('pct', 0), 2),
+                         'dual_verified': m.get('dual_verified')}
+            out['candidate_quotes'] = cq
+            out['candidate_quote_verify'] = {
+                'ok_count': len(verify2.get('ok', [])),
+                'mismatch': verify2.get('mismatch', []),
+            }
+    except Exception as e:
+        out['candidate_quotes_error'] = _err(e)
     return out
 
 
@@ -197,6 +236,71 @@ def collect_index_ma():
         out['available'] = bool(out['items'])
     except Exception as e:
         out['error'] = _err(e)
+    # 2026-12-04 兜底：tushare 咸鱼镜像 key 全部失效
+    # （active_ip_limit_exceeded + permission_denied）→ index_daily 返 0 行。
+    # 主源同花顺 iFinD 指数日K（/api/a-share-index/prices/historical，start/end 毫秒时间戳）。
+    if not out['items']:
+        out = _index_ma_ifind(out)
+    return out
+
+
+def _index_ma_ifind(out):
+    """指数 MA5/MA20/偏离/斜率 —— iFinD 兜底源。
+
+    2026-12-04 新增。tushare index_daily 失效（key 限额）时启用。
+    iFinD 返回 date_ms + close_price，按日期升序后与 tushare 口径一致自算均线。
+    """
+    out = dict(out or {})
+    out['items'] = {}
+    out['source'] = 'ifind'
+    try:
+        from ths_client import _run
+        end_ms = int(time.time() * 1000)
+        start_ms = end_ms - 90 * 24 * 3600 * 1000
+        idx_ts = {
+            'sh000001': '000001.SH', 'sz399001': '399001.SZ', 'sz399006': '399006.SZ',
+            'sh000688': '000688.SH', 'sh000300': '000300.SH', 'sh000905': '000905.SH',
+            'sz399102': '399102.SZ',
+        }
+        for code, ts_code in idx_ts.items():
+            d = _run(['raw', '/api/a-share-index/prices/historical',
+                      f'thscode={ts_code}', 'interval=1d',
+                      f'start={start_ms}', f'end={end_ms}'], timeout=90)
+            items = (d or {}).get('item') or []
+            rows = sorted(items, key=lambda x: x.get('date_ms') or 0)
+            closes = [float(x['close_price']) for x in rows if x.get('close_price')]
+            if len(closes) < 20:
+                continue
+            ma5 = round(sum(closes[-5:]) / 5.0, 2)
+            ma20 = round(sum(closes[-20:]) / 20.0, 2)
+            # 近 6 个交易日收盘/涨跌幅/成交额（供报告做环比对比表）
+            hist = []
+            for i in range(len(rows) - 1, max(len(rows) - 7, 0) - 1, -1):
+                x = rows[i]
+                prev_c = float(rows[i - 1]['close_price']) if i > 0 and rows[i - 1].get('close_price') else None
+                c = float(x['close_price'])
+                hist.append({
+                    'date': datetime.fromtimestamp(x['date_ms'] / 1000).strftime('%Y%m%d'),
+                    'close': round(c, 2),
+                    'pct': round((c - prev_c) / prev_c * 100, 2) if prev_c else None,
+                    'turnover_yi': round(float(x.get('turnover') or 0) / 1e8, 1),
+                })
+            out['items'][code] = {
+                'name': IDX_NAMES.get(code, code),
+                'ma5': ma5, 'ma20': ma20,
+                'bias_ma20': round((closes[-1] - ma20) / ma20 * 100, 2),
+                'ma20_slope_10d': _ma_slope(closes),
+                'close_from_history': closes[-1],
+                'hist': hist,
+            }
+            out['trade_date'] = datetime.fromtimestamp(
+                rows[-1]['date_ms'] / 1000).strftime('%Y%m%d')
+        out['available'] = bool(out['items'])
+        if not out['available'] and not out.get('error'):
+            out['error'] = 'iFinD 指数日K返回空'
+    except Exception as e:
+        out['error'] = _err(e)
+        out['available'] = False
     return out
 
 
@@ -272,7 +376,8 @@ def collect_limit_pool():
                     break
         if df is None:
             out['error'] = ((out['error'] + ' | ') if out['error'] else '') + 'tushare 近 6 日无数据'
-            return out
+            # 2026-12-04 兜底：tushare key 全失效 → 东方财富涨停池（push2ex）
+            return _limit_pool_eastmoney(out)
         out['trade_date'] = found_date
         out['is_today'] = (found_date == today)
         u = df[df['limit'] == 'U']
@@ -419,6 +524,175 @@ def collect_market_width():
     return out
 
 
+def _limit_pool_history(days=6):
+    """涨停池近 N 个交易日概览（家数 / 连板高度 / 封板额）—— 供报告做环比表。
+
+    2026-12-04 新增。东财 getTopicZTPool 的 date 参数生效（实测），
+    但 qdate 字段恒为服务器当天，不可靠 —— 交易日一律取请求日期。
+    """
+    hist = []
+    try:
+        import requests
+        H = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+             'Referer': 'https://quote.eastmoney.com/'}
+        d0 = datetime.now()
+        for back in range(0, days):
+            d = (d0 - timedelta(days=back)).strftime('%Y%m%d')
+            url = ('https://push2ex.eastmoney.com/getTopicZTPool'
+                   '?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt'
+                   '&Pageindex=0&pagesize=800&sort=fbt%3Aasc'
+                   f'&date={d}')
+            try:
+                r = requests.get(url, headers=H, timeout=25).json()
+            except Exception:
+                continue
+            pool = (r.get('data') or {}).get('pool') or []
+            if not pool:
+                continue
+            streaks = [int(x.get('lbc') or 1) for x in pool]
+            sh = {}
+            for k in streaks:
+                sh[k] = sh.get(k, 0) + 1
+            seal = 0.0
+            for x in pool:
+                try:
+                    seal += float(x.get('fund') or 0)
+                except Exception:
+                    pass
+            hist.append({
+                'trade_date': d,
+                'limit_up': len(pool),
+                'max_streak': max(streaks),
+                'streak_ge2': sum(v for k, v in sh.items() if k >= 2),
+                'streak_hist': {str(k): v for k, v in sorted(sh.items())},
+                'seal_yi': round(seal / 1e8, 2),
+            })
+    except Exception:
+        pass
+    return hist
+
+
+def _limit_pool_eastmoney(out):
+    """涨停池 —— 东方财富 push2ex 兜底源。
+
+    2026-12-04 新增。iFinD 涨停池返空 + tushare limit_list_d key 失效时启用。
+    东财 getTopicZTPool 字段：c=代码 n=名称 lbc=连板数 fbt=首次封板时间
+    lbt=最后封板时间 fund=封单金额 hybk=行业板块 zbc=炸板次数 hs=换手率
+    """
+    out = dict(out or {})
+    out['limit_up'] = []
+    out['streak_hist'] = {}
+    out['max_streak'] = 0
+    try:
+        import requests
+        H = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+             'Referer': 'https://quote.eastmoney.com/'}
+        today = datetime.now().strftime('%Y%m%d')
+        # 2026-12-04 实测结论（重要，别再改错）：
+        #   · 请求参数 date **是生效的**：date=20261203 → 12/03 的 88 只；
+        #     date=20261202 → 12/02 的 85 只；盘前 date=20261204 → 0 只（正确）。
+        #   · 响应体 qdate 字段**不可信**：无论请求哪天，qdate 恒等于服务器当天
+        #     （实测请求 20261127 也返回 qdate=20261204）。
+        # 因此交易日必须取「请求的 date」，不能用 qdate，否则会把 12/03 的池子
+        # 标成 12/04。
+        for back in range(0, 6):
+            d = (datetime.now() - timedelta(days=back)).strftime('%Y%m%d')
+            url = ('https://push2ex.eastmoney.com/getTopicZTPool'
+                   '?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt'
+                   f'&Pageindex=0&pagesize=800&sort=fbt%3Aasc&date={d}')
+            try:
+                r = requests.get(url, headers=H, timeout=25).json()
+            except Exception:
+                continue
+            data = r.get('data') or {}
+            pool = data.get('pool') or []
+            if not pool:
+                continue
+            # 交易日 = 请求的 date（qdate 恒为服务器当天，不可靠）
+            out['trade_date'] = d
+            out['is_today'] = (d == today)
+            out['source'] = 'eastmoney push2ex 涨停池 (%s)' % d
+            up = []
+            hist = {}
+            for x in pool:
+                streak = int(x.get('lbc') or 1)
+                up.append({
+                    'code': x.get('c'), 'name': x.get('n'),
+                    'streak': streak,
+                    'limit_amount': x.get('fund'),
+                    'industry': x.get('hybk'),
+                    'amount': x.get('amount'),
+                    'turnover_ratio': x.get('hs'),
+                    'open_times': x.get('zbc'),
+                    'first_time': x.get('fbt'), 'last_time': x.get('lbt'),
+                })
+                hist[streak] = hist.get(streak, 0) + 1
+            out['limit_up'] = up
+            out['streak_hist'] = hist
+            out['max_streak'] = max(hist) if hist else 0
+            out['limit_up_count'] = len(up)
+            out['streak_ge2_count'] = sum(v for k, v in hist.items() if k >= 2)
+            out['industry_hist'] = {}
+            for x in up:
+                ind = x.get('industry') or '未知'
+                out['industry_hist'][ind] = out['industry_hist'].get(ind, 0) + 1
+            out['available'] = True
+            out['error'] = ((out.get('error') + ' | ') if out.get('error') else '') + '已用东财兜底'
+            if not out['is_today']:
+                out['stale'] = True
+                out['error'] += ' | ⚠️该数据为最近交易日（%s）收盘口径，非今日盘中' % d
+            # 近 6 个交易日涨停池概览（供报告做环比表）
+            out['history'] = _limit_pool_history(6)
+            return out
+        out['error'] = ((out.get('error') + ' | ') if out.get('error') else '') + '东财涨停池近 6 日无数据'
+    except Exception as e:
+        out['error'] = ((out.get('error') + ' | ') if out.get('error') else '') + _err(e)
+    out['available'] = False
+    return out
+
+
+def _hsgt_eastmoney(out):
+    """沪深港通 —— 东方财富 RPT_MUTUAL_DEAL_HISTORY 兜底源。
+
+    2026-12-04 新增。tushare moneyflow_hsgt key 失效时启用。
+    口径与 tushare 一致：北向 = 单边买入成交额（**非净流入**），南向 = 真净流入。
+    """
+    out = dict(out or {})
+    out['series'] = []
+    try:
+        import hsgt_verified as hv
+        series = []
+        for i in range(0, 12):
+            d = (datetime.now() - timedelta(days=i)).strftime('%Y-%m-%d')
+            try:
+                em = hv.eastmoney_hsgt(d)
+            except Exception:
+                em = None
+            if not em:
+                continue
+            series.append({
+                'trade_date': d.replace('-', ''),
+                'north_deal_wan': em.get('north_deal_wan'),
+                'sh_deal_wan': em.get('sh_deal_wan'),
+                'sz_deal_wan': em.get('sz_deal_wan'),
+                'south_net_wan': em.get('south_net_wan'),
+            })
+        if series:
+            out['series'] = series
+            out['available'] = True
+            out['source'] = 'eastmoney RPT_MUTUAL_DEAL_HISTORY'
+            out['semantics'] = {
+                'north': '北向单边买入成交额（万元）—— 非净流入',
+                'south': '南向净流入（万元）',
+            }
+            out['error'] = ((out.get('error') + ' | ') if out.get('error') else '') + '已用东财兜底'
+    except Exception as e:
+        out['error'] = ((out.get('error') + ' | ') if out.get('error') else '') + _err(e)
+    if not out['series']:
+        out['available'] = False
+    return out
+
+
 # ---------------------------------------------------------- 5. 北向/南向资金
 def collect_hsgt():
     out = {'available': False, 'error': None, 'series': [], 'semantics': None}
@@ -445,6 +719,10 @@ def collect_hsgt():
             out['available'] = True
     except Exception as e:
         out['error'] = _err(e)
+    # 2026-12-04 兜底：tushare moneyflow_hsgt key 全失效 → 东方财富
+    # RPT_MUTUAL_DEAL_HISTORY（口径同 tushare：北向=成交额，南向=净流入）
+    if not out['series']:
+        out = _hsgt_eastmoney(out)
     return out
 
 
@@ -498,6 +776,39 @@ def collect_sectors():
                     out['error'] += ' | 已用 tushare industry 兜底'
             except Exception as e:
                 out['error'] += ' | tushare兜底失败: %s' % _err(e)
+            # 2026-12-04 兜底：tushare key 失效 → 用东财涨停池的 hybk 行业字段
+            if not out['available']:
+                try:
+                    import requests
+                    H = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+                         'Referer': 'https://quote.eastmoney.com/'}
+                    # 盘前当日池子为空 -> 回溯最近有数据的交易日
+                    for back in range(0, 6):
+                        d = (datetime.now() - timedelta(days=back)).strftime('%Y%m%d')
+                        url = ('https://push2ex.eastmoney.com/getTopicZTPool'
+                               '?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt'
+                               '&Pageindex=0&pagesize=800&sort=fbt%3Aasc'
+                               f'&date={d}')
+                        try:
+                            r = requests.get(url, headers=H, timeout=25).json()
+                        except Exception:
+                            continue
+                        data = r.get('data') or {}
+                        pool = data.get('pool') or []
+                        if not pool:
+                            continue
+                        out['limit_up_reasons'] = [
+                            {'code': x.get('c'), 'name': x.get('n'),
+                             'reason': x.get('hybk'), 'streak': int(x.get('lbc') or 1),
+                             'limit_amount': x.get('fund')}
+                            for x in pool]
+                        out['source'] = 'eastmoney push2ex 行业兜底 (%s)' % d
+                        out['trade_date'] = d
+                        out['available'] = True
+                        out['error'] += ' | 已用东财涨停池行业兜底 (%s)' % d
+                        break
+                except Exception as e:
+                    out['error'] += ' | 东财兜底失败: %s' % _err(e)
         # 龙虎榜（可能为空）
         try:
             d2 = _run(['raw', '/api/a-share/special-data/dragon-tiger-list'], timeout=60)
@@ -578,13 +889,16 @@ def collect_candidate():
     out = {'available': False, 'error': None, 'source': None, 'pool': None}
     base = os.path.join(WORKSPACE, 'a_stock_plan/daily')
     cands = []
+    # 2026-12-04：窗口从 5 个交易日放宽到 12 天 —— 最近 12 天都没有新候选池
+    # （最后一批是 11/27 的候选股评估），窗口太窄会误报「无候选池」。
+    LOOKBACK_DAYS = 12
     if os.path.isdir(base):
-        for day in sorted(os.listdir(base), reverse=True)[:5]:
+        for day in sorted(os.listdir(base), reverse=True)[:LOOKBACK_DAYS]:
             p = os.path.join(base, day, '候选股票池.json')
             if os.path.exists(p):
                 cands.append((day, p))
     # 也看 tomorrow_pool.json / 候选股评估_*.json
-    for day in sorted(os.listdir(base), reverse=True)[:5] if os.path.isdir(base) else []:
+    for day in sorted(os.listdir(base), reverse=True)[:LOOKBACK_DAYS] if os.path.isdir(base) else []:
         dd = os.path.join(base, day)
         if not os.path.isdir(dd):
             continue
@@ -592,7 +906,7 @@ def collect_candidate():
             if f.startswith('候选股评估') and f.endswith('.json'):
                 cands.append((day, os.path.join(dd, f)))
     if not cands:
-        out['error'] = '近 5 个交易日内未找到候选股票池 JSON'
+        out['error'] = '近 %d 天内未找到候选股票池 JSON' % LOOKBACK_DAYS
         return out
     day, path = cands[0]
     try:
@@ -681,8 +995,23 @@ def main():
     with open(out_path, 'w', encoding='utf-8') as f:
         json.dump(result, f, ensure_ascii=False, indent=2)
 
-    print(f'\n落盘: {out_path}')
-    print(json.dumps(result['summary'], ensure_ascii=False, indent=2))
+    # 2026-12-04 修改：summary 原本 indent=2 全量打印（603B ≈197 tokens 还算小，
+    # 但 result 里其他大块字段若被误加进来会瞬间膨胀）。改成紧凑单行 + 关键项摘要。
+    s = result.get('summary') or {}
+    print(f'[WROTE] {out_path}  {os.path.getsize(out_path)}B')
+    print('[SUMMARY] '
+          f'quote_ok={s.get("quote_verified")} mismatch={s.get("quote_mismatch")} '
+          f'ma={s.get("index_ma_count")} LU={s.get("limit_up_count")} LD={s.get("limit_down_count")} '
+          f'width={s.get("market_width_total")} hsgt={s.get("hsgt_days")}d '
+          f'pos={s.get("positions_count")} pending={s.get("pending_orders")}')
+    q = s.get('queue') or {}
+    print(f'[QUEUE] processed={q.get("processed")} pending={q.get("pending")} stale={q.get("stale")}')
+    print(f'[FRESH] limit_pool={s.get("limit_pool_trade_date")} today={s.get("limit_pool_is_today")} '
+          f'stale={s.get("limit_pool_stale")} break={s.get("limit_break_count")} '
+          f'ma_date={s.get("index_ma_trade_date")}')
+    warn = s.get('data_freshness_warnings') or []
+    print(f'[WARN] {len(warn)} ' + ('; '.join(str(x) for x in warn[:3]) if warn else 'none'))
+    print('[TIP] 完整 summary 见 json 文件的 summary 字段')
     return 0
 
 

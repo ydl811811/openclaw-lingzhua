@@ -14,8 +14,8 @@ import urllib.request as urllib
 
 warnings.filterwarnings('ignore')
 
-WORKSPACE = "/home/YDL/.openclaw/workspace"
-CACHE_DIR = "/home/YDL/.openclaw/agent_stock_work/cache_temp"
+WORKSPACE = "/vol2/YDL/.openclaw/workspace"
+CACHE_DIR = "/vol2/YDL/.openclaw/agent_stock_work/cache_temp"
 
 # 飞书推送
 

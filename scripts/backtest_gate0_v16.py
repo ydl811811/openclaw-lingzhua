@@ -29,7 +29,7 @@ from collections import defaultdict
 
 import numpy as np
 
-WORKSPACE = "/home/YDL/.openclaw/workspace"
+WORKSPACE = "/vol2/YDL/.openclaw/workspace"
 CACHE_DIR = f"{WORKSPACE}/cache_temp/tushare_replay"
 
 # ---------------- 参数（v1.6） ----------------

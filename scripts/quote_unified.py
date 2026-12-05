@@ -330,9 +330,31 @@ def fetch_verified(codes, require_sources=('ths', 'tencent')):
 
 if __name__ == '__main__':
     import json
-    codes = sys.argv[1:] or ['512690', '300613', '600619']
+    # 2026-12-04 修复：原先默认 print 全量 report + merged（10 只实测 9823B≈3000tokens）。
+    # 现在默认只输出 ≤10 行摘要；要全量 JSON 时显式加 --json。
+    argv = sys.argv[1:]
+    want_json = '--json' in argv
+    argv = [a for a in argv if a != '--json']
+    codes = argv or ['512690', '300613', '600619']
     ok, merged, report = fetch_verified(codes)
-    print('双源校验:', 'PASS' if ok else 'FAIL')
-    print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
-    print('--- merged ---')
-    print(json.dumps(merged, ensure_ascii=False, indent=2, default=str))
+    if want_json:
+        print('双源校验:', 'PASS' if ok else 'FAIL')
+        print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+        print('--- merged ---')
+        print(json.dumps(merged, ensure_ascii=False, indent=2, default=str))
+    else:
+        print(f'[VERIFY] {"PASS" if ok else "FAIL"}  ok={len(report.get("ok") or [])} '
+              f'mismatch={len(report.get("mismatch") or [])} '
+              f'missing={len(report.get("missing") or [])} '
+              f'arbitrated={len(report.get("arbitrated") or [])}')
+        if report.get('mismatch'):
+            print('[MISMATCH] ' + ','.join(map(str, report['mismatch'])))
+        if report.get('missing'):
+            print('[MISSING] ' + ','.join(map(str, report['missing'])))
+        for c in codes:
+            d = merged.get(c) or merged.get(to_ths_code(c)) or {}
+            if not d:
+                continue
+            print(f'[Q] {c} {d.get("name") or ""} price={d.get("price")} pct={d.get("pct")} '
+                  f'prev={d.get("prev_close")} open={d.get("open")} high={d.get("high")} low={d.get("low")}')
+        print('[TIP] 需要完整 JSON 请加 --json')

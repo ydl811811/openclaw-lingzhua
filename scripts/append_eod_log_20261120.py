@@ -2,7 +2,7 @@
 """追加 2026-11-20 收盘结算到 trade_log"""
 import pathlib
 
-LOG = pathlib.Path("/home/YDL/.openclaw/workspace/a_stock_plan/simulated/trade_log_2026-11-20.md")
+LOG = pathlib.Path("/vol2/YDL/.openclaw/workspace/a_stock_plan/simulated/trade_log_2026-11-20.md")
 
 block = """
 ---

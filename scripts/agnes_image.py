@@ -22,7 +22,7 @@ import urllib.error
 from pathlib import Path
 
 # 从 openclaw.json 读 agnes API key
-OPENCLAW_JSON = Path("/home/YDL/.openclaw/openclaw.json")
+OPENCLAW_JSON = Path("/vol2/YDL/.openclaw/openclaw.json")
 BASE_URL = "https://apihub.agnes-ai.com/v1/images/generations"
 
 MODEL_ALIAS = {

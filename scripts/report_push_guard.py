@@ -20,7 +20,7 @@ import subprocess
 import sys
 from datetime import datetime
 
-WORKSPACE = '/home/YDL/.openclaw/workspace'
+WORKSPACE = '/vol2/YDL/.openclaw/workspace'
 STATE_FILE = f'{WORKSPACE}/logs/report_push_state.json'
 DAILY_DIR = f'{WORKSPACE}/a_stock_plan/daily'
 LOG_FILE = f'{WORKSPACE}/logs/report_push_guard.log'

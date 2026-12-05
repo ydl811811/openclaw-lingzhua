@@ -3,8 +3,8 @@
 
 set -e
 
-SCRIPT_DIR="/home/YDL/.openclaw/workspace/scripts"
-LOG_DIR="/home/YDL/.openclaw/workspace/logs"
+SCRIPT_DIR="/vol2/YDL/.openclaw/workspace/scripts"
+LOG_DIR="/vol2/YDL/.openclaw/workspace/logs"
 
 echo "🔧 检查并确保A股突击计划服务正常运行"
 echo "="$(printf '=%.0s' {1..50})
@@ -82,7 +82,7 @@ fi
 
 # 4. 检查复盘报告目录
 echo "📋 检查复盘报告..."
-report_dir="/home/YDL/.openclaw/workspace/a_stock_plan/daily"
+report_dir="/vol2/YDL/.openclaw/workspace/a_stock_plan/daily"
 if [ -d "$report_dir" ]; then
     report_count=$(find "$report_dir" -name "*.md" -type f | wc -l)
     echo "   ✅ 复盘报告目录正常，有 $report_count 个报告"

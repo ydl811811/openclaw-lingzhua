@@ -4,7 +4,7 @@
 覆盖：夜间新闻、昨日总结、候选池、持仓状态、操作计划
 
 定时任务：
-0 8 * * 1-5 python3 /home/YDL/.openclaw/workspace/scripts/morning_briefing_auto.py
+0 8 * * 1-5 python3 /vol2/YDL/.openclaw/workspace/scripts/morning_briefing_auto.py
 """
 import urllib.request
 import json
@@ -22,7 +22,7 @@ from pathlib import Path
 
 # tushare replay 客户端（唯一入口）
 import sys
-sys.path.insert(0, '/home/YDL/.openclaw/workspace/scripts')
+sys.path.insert(0, '/vol2/YDL/.openclaw/workspace/scripts')
 from tushare_client import TushareClient, clear_cache as tushare_clear_cache  # noqa: E402
 # 同花顺沪深港通资金（口径验证与北向真值回溯）
 from ths_hsgt import north_realtime, north_history  # noqa: E402
@@ -30,11 +30,11 @@ from ths_hsgt import north_realtime, north_history  # noqa: E402
 from hsgt_verified import verified_hsgt  # noqa: E402
 
 # ============ 配置 ============
-OUTPUT_DIR = "/home/YDL/.openclaw/workspace/a_stock_plan/daily"
-TEMPLATE_FILE = "/home/YDL/.openclaw/workspace/a_stock_plan/template/晨报模板.md"
-TRADING_LEDGER = "/home/YDL/.openclaw/workspace/a_stock_plan/交易记录台账.md"
-MARKET_SUMMARY_FILE = "/home/YDL/.openclaw/workspace/a_stock_plan/fund_flow/市场数据汇总.md"
-CANDIDATE_POOL_DIR = "/home/YDL/.openclaw/workspace/a_stock_plan/daily"
+OUTPUT_DIR = "/vol2/YDL/.openclaw/workspace/a_stock_plan/daily"
+TEMPLATE_FILE = "/vol2/YDL/.openclaw/workspace/a_stock_plan/template/晨报模板.md"
+TRADING_LEDGER = "/vol2/YDL/.openclaw/workspace/a_stock_plan/交易记录台账.md"
+MARKET_SUMMARY_FILE = "/vol2/YDL/.openclaw/workspace/a_stock_plan/fund_flow/市场数据汇总.md"
+CANDIDATE_POOL_DIR = "/vol2/YDL/.openclaw/workspace/a_stock_plan/daily"
 
 # 飞书推送
 

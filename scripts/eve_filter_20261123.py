@@ -7,7 +7,7 @@
 """
 import json, datetime
 
-P = '/home/YDL/.openclaw/workspace/a_stock_plan/simulated/positions.json'
+P = '/vol2/YDL/.openclaw/workspace/a_stock_plan/simulated/positions.json'
 d = json.load(open(P, encoding='utf-8'))
 
 NOTE = ("2026-11-23 19:20 晚间筛选（为 11/24 准备）：双源（同花顺 iFinD + 腾讯）一致，"

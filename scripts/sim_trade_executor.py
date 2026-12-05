@@ -37,7 +37,7 @@ import time
 from datetime import datetime, time as dtime, timedelta
 from pathlib import Path
 
-WORKSPACE = "/home/YDL/.openclaw/workspace"
+WORKSPACE = "/vol2/YDL/.openclaw/workspace"
 SIM_DIR = Path(f"{WORKSPACE}/a_stock_plan/simulated")
 POSITIONS = Path(os.environ.get("SIM_POSITIONS", SIM_DIR / "positions.json"))
 DIRECTIVES = Path(os.environ.get("SIM_DIRECTIVES", SIM_DIR / "directives.json"))
@@ -953,21 +953,39 @@ def _execute_inner():
         stage = None
         target = None
         ratio = None
-        # 先判第二档（清仓），再判第一档（减半）——若两档都已越过，直接清仓
-        if tp2 and px >= tp2 and "tp2" not in done:
+        # 2026-12-04 P0 修复：止盈档位判定与模式授权被写成互斥 elif，导致两个 bug：
+        #   ① half 模式下价格同时越过 tp1/tp2 时，原 elif 链只会选到 tp2，
+        #      随后的 mode 白名单又把 tp2 降级为 None → **tp1 永远不会被评估**，
+        #      于是「到 0.44 减 1/3」在两档同越时彻底哑火（512690 实际发生）。
+        #   ② tp_mode="half" 落在 ("full","half","both") 白名单里 → tp2 直接清仓，
+        #      与同一行注释「只开 half 模式时，第二档清仓不生效」**完全相反**。
+        #      11-24 决策明确「0.45 清仓位未开自动」，半仓模式绝不能全清。
+        # 改为两段判定：先算「档位候选」，再按模式授权选档。
+        #   tp2（清仓）只在 full/both 模式生效；half 模式下即使越过 tp2 也只走 tp1 减仓。
+        tp1_hit = bool(tp1 and px >= tp1 and "tp1" not in done)
+        tp2_hit = bool(tp2 and px >= tp2 and "tp2" not in done)
+        if tp2_hit and tp_mode in ("full", "both"):
             stage, target, ratio = "tp2", tp2, 1.0
-        elif tp1 and px >= tp1 and "tp1" not in done:
+        elif tp1_hit:
             # 2026-11-28 Phase1 B12：止盈第一档默认减仓比例 0.5 → 0.3333
             # （对齐 v1.2 §1.4「止盈 1/2 各减 1/3」）
             stage, target, ratio = "tp1", tp1, float(p.get("take_profit_1_ratio", 0.3333))
-        if stage == "tp2" and tp_mode not in ("full", "half", "both"):
-            # 只开 half 模式时，第二档清仓不生效（第一档减半仍然生效）
-            stage = None
+        elif tp2_hit:
+            # 只有 tp2 越线（tp1 未越线或已执行过）且模式不含 full/both → 不清仓
+            log(f"⏭️ 跳过自动止盈 {p['code']} {p['name']}: 现价 {px} 已越 tp2 {tp2}，"
+                f"但 take_profit_auto='{tp_mode}' 不含 full/both → 不清仓")
+            continue
         if stage is None:
             continue
         total_shares = p["shares"]
-        sell_shares = int(total_shares * ratio)
-        # A股最小交易单位 100 股；不足 100 股则全卖（避免留下 50 股这种卖不掉也留不住的仓位）
+        # 2026-12-04 P0 修复：减仓数量必须落在 100 份整手上。
+        # 原实现 int(total*ratio) 直接截断 → 24000×0.3333 = 7999 份（非法零股），
+        # A 股最小交易单位 100 份，7999 份根本卖不出去。
+        # 改为：先算理想份数 → 换算成手数取整 → 回乘 100。
+        # 用 round(手数) 而非 floor，保证 1/3 减仓落在 8000 份（24000 的三分之一），
+        # 而不是因 float 截断退到 7900 份。
+        sell_shares = int(round(total_shares * ratio / 100.0)) * 100
+        # 不足 1 手时全卖（避免留下卖不掉也留不住的仓位）
         if ratio < 1.0 and sell_shares < 100:
             sell_shares = total_shares
         if sell_shares <= 0:

@@ -24,15 +24,15 @@ VOLUME_FILE = "/tmp/watchlist_volume.json"
 # 模拟盘条件单账本：pending_orders 里有显式 buy_low/buy_high/gates，
 # 是「模拟盘真正可执行」的口径，与 WATCHLIST 的技术扫描区不同，二者并存。
 # 2026-10-28：监控改用模拟盘口径判定，避免推送「已进技术区但模拟盘不能买」的噪声信号。
-SIM_ORDERS_FILE = "/home/YDL/.openclaw/workspace/a_stock_plan/simulated/positions.json"
+SIM_ORDERS_FILE = "/vol2/YDL/.openclaw/workspace/a_stock_plan/simulated/positions.json"
 # 2026-11-19 新增：财务核验结论缓存（由复盘/风控批次写入）。
 # no_earnings_bomb 门槛此前恒返回 None，导致 603379 条件单永远不可能成交。
-FINANCE_CHECK_FILE = "/home/YDL/.openclaw/workspace/a_stock_plan/daily/latest_finance_check.json"
+FINANCE_CHECK_FILE = "/vol2/YDL/.openclaw/workspace/a_stock_plan/daily/latest_finance_check.json"
 # 2026-11-24 新增：模拟盘买入指令文件（与 sim_trade_executor.py 共用）
 # 根因：此前监控脚本只推送提醒、不写指令 → 条件单成立到实际成交产生 43 分钟延迟，
 # 且执行器按「执行时刻现价」成交，导致成交价跑出买入区间上沿（600619 10:13 案例）。
 # 现改为：条件单全数成立 → 监控脚本立即写 buy 指令（含成交价上限）→ 执行器 15s 内成交。
-DIRECTIVES_FILE = "/home/YDL/.openclaw/workspace/a_stock_plan/simulated/directives.json"
+DIRECTIVES_FILE = "/vol2/YDL/.openclaw/workspace/a_stock_plan/simulated/directives.json"
 
 # 2026-11-28 Phase1 B6：回踩缩量判定区间（对齐 v1.2 §1.3 pullback_vol_low/high）
 # 改前：today_volume < avg_volume * 0.8（单边，只有上界）
@@ -530,7 +530,7 @@ def load_latest_zones():
     区间完全失效却还在参与判定 —— 属于用过期数据做决策。
     这里改为每天重新评估后读取最新 JSON，区间随数据滚动。
     """
-    base = "/home/YDL/.openclaw/workspace/a_stock_plan/daily"
+    base = "/vol2/YDL/.openclaw/workspace/a_stock_plan/daily"
     try:
         days = sorted([d for d in os.listdir(base) if re.match(r'^\d{4}-\d{2}-\d{2}$', d)], reverse=True)
     except Exception as e:
@@ -1205,7 +1205,7 @@ def main():
 # 止损/取消清仓的标的由执行器自动写入 rebuy_pool.json；
 # 监控新增路径 C：冷却期满 + 结构重建 + 不追高 + 缩量 → 推送「回补提醒」。
 # ============================================================
-REBUY_POOL_FILE = "/home/YDL/.openclaw/workspace/a_stock_plan/simulated/rebuy_pool.json"
+REBUY_POOL_FILE = "/vol2/YDL/.openclaw/workspace/a_stock_plan/simulated/rebuy_pool.json"
 _REBUY_TTL = 900
 
 

@@ -225,7 +225,7 @@ def main():
         print("\nℹ️  已跳过飞书推送（2026-11-09 起只落盘，不刷屏）")
         
         # 保存结果到文件（覆盖写入，只保留最新一份）
-        save_path = f"/home/YDL/.openclaw/workspace/a_stock_plan/daily/{datetime.now().strftime('%Y-%m-%d')}/候选股评估_{datetime.now().strftime('%Y%m%d')}.json"
+        save_path = f"/vol2/YDL/.openclaw/workspace/a_stock_plan/daily/{datetime.now().strftime('%Y-%m-%d')}/候选股评估_{datetime.now().strftime('%Y%m%d')}.json"
         os.makedirs(os.path.dirname(save_path), exist_ok=True)
         with open(save_path, 'w') as f:
             json.dump(results, f, ensure_ascii=False, indent=2)
