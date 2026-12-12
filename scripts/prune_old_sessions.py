@@ -21,6 +21,10 @@ import time
 
 PROTECT = ("agent:main:feishu:", "agent:main:a2a:")
 
+# 绝对路径：systemd 干净环境无 PATH 注入，不能依赖裸 `openclaw`。
+# 用稳定软链（指向 openclaw.mjs），不用 tmp/agent-cli 下的临时 wrapper。
+OPENCLAW_BIN = "/vol2/YDL/.npm-global/bin/openclaw"
+
 
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -30,7 +34,7 @@ def main() -> int:
     args = ap.parse_args()
 
     raw = subprocess.run(
-        ["openclaw", "sessions", "list", "--json", "--limit", "all"],
+        [OPENCLAW_BIN, "sessions", "list", "--json", "--limit", "all"],
         capture_output=True, text=True, cwd="/vol2/YDL", check=False,
     ).stdout
     try:
@@ -70,7 +74,7 @@ def main() -> int:
     for i in range(0, len(keys), 40):
         batch = keys[i: i + 40]
         r = subprocess.run(
-            ["openclaw", "sessions", "delete", "--agent", "main", "--yes", *batch],
+            [OPENCLAW_BIN, "sessions", "delete", "--agent", "main", "--yes", *batch],
             capture_output=True, text=True, cwd="/vol2/YDL", check=False,
         )
         print(f"[prune] 批次 {i//40+1}: rc={r.returncode}")

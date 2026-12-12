@@ -176,7 +176,7 @@ def log(msg):
     15 秒轮询下每天可产生 4000+ 行噪音，不轮转会无限增长。
     """
     line = f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
-    print(line)
+    # 2026-12-06 修复：去掉 print，避免 systemd StandardOutput=append 二次写入同一文件导致日志双行
     try:
         lp = Path(f"{WORKSPACE}/logs/sim_executor.log")
         if lp.exists() and lp.stat().st_size > MAX_LOG_BYTES:
@@ -580,6 +580,11 @@ def reconcile():
 
 
 def execute():
+    # 2026-12-06 修复：周末/节假日硬校验，避免 timer 在非交易日误触发拉行情、改账本 as_of
+    # （timer 的 OnCalendar 已加 Mon..Fri，这里做第二道防线，覆盖法定节假日）
+    if datetime.now().weekday() >= 5:
+        log(f"😴 非交易日（周末），跳过本轮执行")
+        return 0
     # 2026-11-20：常驻 watcher(15s) 与 timer(09:30/13:30/15:05) 会并发进入 execute()，
     # 可能双写账本 / 双买同一指令。加进程间排他锁：抢不到锁就跳过本轮。
     import fcntl
@@ -1067,8 +1072,9 @@ def _execute_inner():
         d["total_asset"] = _new_asset
         d["total_return_pct"] = round((_new_asset / d["capital"] - 1) * 100, 2)
         d["as_of"] = datetime.now().isoformat()
-        # risk_flags 随持仓变化重建（仅在无止损/止盈事件时，避免覆盖事件说明）
-        if _changed and not d.get("risk_flags"):
+        # risk_flags 随持仓变化**无条件重建**（2026-12-06 修复：原先 `and not d.get('risk_flags')`
+        # 导致重建一次后永久冻结，持仓变化时字段与实际账本不一致）
+        if _changed:
             _pos_ratio = (_tv / _new_asset * 100) if _new_asset else 0
             d["risk_flags"] = [
                 f"仓位 {_pos_ratio:.2f}%（{len(d['positions'])} 只），现金 {d['cash']:,.2f}"]

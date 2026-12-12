@@ -32,6 +32,19 @@ import numpy as np
 WORKSPACE = "/vol2/YDL/.openclaw/workspace"
 CACHE_DIR = f"{WORKSPACE}/cache_temp/tushare_replay"
 
+# 加载日期窗口（由调用方在加载前设置，按文件名日期过滤以省内存）
+# None = 不限制（向后兼容）。文件名形如 daily_20220104.json / adj_factor_20220104.json。
+LOAD_DATE_FROM = None  # YYYYMMDD，含
+LOAD_DATE_TO = None    # YYYYMMDD，含
+# 严格日期命名文件（可用文件名做窗口快筛）；hash 命名文件一律按行内 trade_date 过滤
+import re as _re
+_DATE_NAMED_RE = _re.compile(r"^(daily|daily_basic|adj_factor)_\d{8}\.json$")
+# 复权因子口径边界：trade_date < 此值的 hash-named adj_factor 一律排除。
+# 12-07 遗留的 2019 及更早 hash 因子是「前复权」脏口径（as-of 基准不同），
+# 与 2020 起 date-named 后复权（tushare 标准）混读会致前复权价错乱
+# （2020 回测首曝：000651 入场 0.245 vs 真实 ~58，净值单日 ×46.7）。
+ADJ_HASH_MIN_DATE = "20200101"
+
 # ---------------- 参数（v1.6） ----------------
 FEE_RATE = 0.00025
 MIN_FEE = 5.0
@@ -81,15 +94,35 @@ BASE_BOUNCE_BODY_MIN = 0.40
 # ---------------- 数据加载 ----------------
 
 def _read_cache(pattern, min_rows=1):
-    import glob
+    import glob, re
     out = []
+    has_window = LOAD_DATE_FROM is not None or LOAD_DATE_TO is not None
     for fp in glob.glob(os.path.join(CACHE_DIR, pattern)):
+        # 文件名快筛：仅对「严格日期命名」文件(daily_20220104.json / daily_basic_20220104.json)
+        # 生效，按文件名日期跳过窗口外文件。
+        # ⚠️ 2025 数据是 hash 命名(daily_<32位hex>.json)，文件名里出现的8位数字是 hash 片段、
+        #    不是日期，绝不能拿它做窗口判断——否则会误删窗口内数据
+        #    (2026-12-08 事故：243个交易日被砍到180天，方案1 2025 收益从 +87.51% 变 +8.12%)。
+        base = os.path.basename(fp)
+        named_by_date = bool(_DATE_NAMED_RE.match(base))
+        if has_window and named_by_date:
+            d = base.split("_")[-1].replace(".json", "")
+            if LOAD_DATE_FROM is not None and d < LOAD_DATE_FROM:
+                continue
+            if LOAD_DATE_TO is not None and d > LOAD_DATE_TO:
+                continue
         try:
             with open(fp, "r", encoding="utf-8") as f:
                 rows = json.load(f)
         except Exception:
             continue
         if isinstance(rows, list) and len(rows) >= min_rows:
+            if has_window:
+                # 按每行真实 trade_date 过滤（对 hash 命名文件尤其关键）
+                rows = [r for r in rows
+                        if isinstance(r, dict)
+                        and (LOAD_DATE_FROM is None or str(r.get("trade_date", "")) >= LOAD_DATE_FROM)
+                        and (LOAD_DATE_TO is None or str(r.get("trade_date", "")) <= LOAD_DATE_TO)]
             out.extend(rows)
     return out
 
@@ -118,6 +151,11 @@ def load_market():
         ks = sorted(seen)
         # tuple = (date, open, high, low, close, pre_close, vol, amount)
         # 日期单独取出，数值列从 index 1 开始
+        if not ks:
+            # 纯健壮性修复（不改任何策略/参数）：某股在窗口内只有 daily_basic
+            # 估值行、没有任何 kline 时（长期停牌/退市股），跳过而非让 np.array([])
+            # 变成 1 维导致 _prep 崩溃。2020 回测首次暴露（000043.SZ 等 5 只退市股）。
+            continue
         vals = np.array([seen[k][1:] for k in ks], dtype=np.float64)
         arr = vals
         out[code] = _prep(arr, ks)
@@ -185,18 +223,51 @@ def _prep(arr, dates):
 
 
 def load_adj():
-    """复权因子 → {code: {date: factor}}"""
-    import collections
+    """复权因子 → {code: {date: factor}}（统一后复权口径，tushare 标准 adj_factor）
+
+    优先级：date-named 文件（adj_factor_YYYYMMDD.json，2020-2024 有，后复权）优先；
+    hash-named 文件只补缺（如 2025 全年无 date-named）。
+    排除 trade_date < ADJ_HASH_MIN_DATE 的 hash 因子：12-07 遗留的 2019 预热窗 hash
+    文件是「前复权」脏口径，会与 2020 后复权因子交错覆盖、致前复权价错乱。
+    """
+    import collections, glob, os
     adj = collections.defaultdict(dict)
-    for r in _read_cache("adj_factor_*.json", min_rows=1):
-        code, d = r.get("ts_code"), r.get("trade_date")
-        if not code or not d:
-            continue
+    hash_fps = []
+    for fp in glob.glob(os.path.join(CACHE_DIR, "adj_factor_*.json")):
+        if _DATE_NAMED_RE.match(os.path.basename(fp)):
+            try:
+                rows = json.load(open(fp, encoding="utf-8"))
+            except Exception:
+                continue
+            for r in rows:
+                code, d = r.get("ts_code"), str(r.get("trade_date", ""))
+                if not code or not d:
+                    continue
+                try:
+                    adj[code][d] = float(r["adj_factor"])
+                except Exception:
+                    continue
+        else:
+            hash_fps.append(fp)
+    # hash-named 只补缺，且排除脏口径的 2019 及更早因子
+    for fp in hash_fps:
         try:
-            adj[code][str(d)] = float(r["adj_factor"])
+            rows = json.load(open(fp, encoding="utf-8"))
         except Exception:
             continue
-    return dict(adj)
+        for r in rows:
+            code, d = r.get("ts_code"), str(r.get("trade_date", ""))
+            if not code or not d:
+                continue
+            if d < ADJ_HASH_MIN_DATE:
+                continue
+            if code in adj and d in adj[code]:
+                continue
+            try:
+                adj[code][d] = float(r["adj_factor"])
+            except Exception:
+                continue
+    return {k: dict(v) for k, v in adj.items()}
 
 
 def load_index(code="000300.SH"):
@@ -235,12 +306,20 @@ def apply_adjust(market, adj):
         if base is None or base <= 0:
             continue
         fac = np.array([f.get(d, np.nan) for d in ds], dtype=np.float64)
-        # 缺因子用前值填充
-        for i in range(1, len(fac)):
+        # 向后填充：开头连续 NaN（预热窗无因子，如 2020 回测的 2019 段因 hash 脏口径
+        # 被 load_adj 排除）用首个有效因子回填，保证预热窗与回测窗同一前复权基准。
+        n = len(fac)
+        first_valid = None
+        for i in range(n):
+            if not np.isnan(fac[i]):
+                first_valid = i
+                break
+        if first_valid is not None and first_valid > 0:
+            fac[:first_valid] = fac[first_valid]
+        # 向前填充：中间缺口用前值
+        for i in range(1, n):
             if np.isnan(fac[i]):
                 fac[i] = fac[i - 1]
-        if np.isnan(fac[0]):
-            fac[0] = fac[1] if len(fac) > 1 else np.nan
         ratio = np.where(np.isnan(fac), 1.0, fac / base)
         for k in ("o", "h", "l", "c"):
             m[k] = m[k] * ratio

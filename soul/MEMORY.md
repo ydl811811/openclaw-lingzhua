@@ -266,6 +266,7 @@ python3 /home/YDL/.openclaw/workspace/scripts/a2a_send.py ping                 #
 - **A2A 只发短消息**（≤2000 字/条，≤5000 字/任务）；长产物走文件 + 路径 + SHA256。对端说「只回一句」就严格一句。
 - **任务设计先算 token**：确定性部分纯脚本零模型 → stdout 摘要 ≤10 行，详细落盘 → 只有「需要判断的一段」给模型且 ≤400 字。
 - **定时任务迟到先看 `logs/spawn_fail_state.json`**：429 是模型层常态，取数脚本本身通常没问题。行情类任务**不追历史补跑**（源无历史时点，补跑必造假）。
+- **systemd/cron 脚本调外部命令必须绝对路径**：干净环境无 PATH 注入，裸 `openclaw` 静默失败（prune/a2a_watch 都踩过）；统一用 `OPENCLAW_BIN=/vol2/YDL/.npm-global/bin/openclaw`，验法 `env -i` 跑通。细节 → `docs/ops_rules.md`。
 - **止盈 `take_profit_auto`**：`half` 只执行 tp1，**越过 tp2 也绝不清仓**；`full`/`both` 才到 tp2。股数必须整手 `int(round(n*ratio/100))*100`。档位判定不能写互斥 elif。
 - ⚠️ **遗留待拍板**：`sim_trade_executor.py` 约 1059 行 risk_flags 距止损公式方向写反，会写出「距止损 −5.03%」这种反值。在止损执行路径上，**未自行修**。
 

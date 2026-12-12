@@ -25,6 +25,8 @@ import zstandard
 DB = "/vol2/YDL/.openclaw/agents/main/agent/openclaw-agent.sqlite"
 STATE = "/vol2/YDL/.openclaw/workspace/cache_temp/a2a_watch_state.json"
 LCM_DB = "/vol2/YDL/.openclaw/lcm.db"
+# 绝对路径：cron/command payload 触发时环境 PATH 受限，不能依赖裸 `openclaw`。
+OPENCLAW_BIN = "/vol2/YDL/.npm-global/bin/openclaw"
 TZ = datetime.timezone(datetime.timedelta(hours=8))
 GRACE_MS = 5000          # 状态推进留 5s 余量，避免提交时刻与读取时刻错位漏单
 MAX_REPORTED = 20
@@ -38,6 +40,19 @@ def _decompress(raw):
         return json.loads(raw.decode("utf-8", "replace"))
     except Exception:
         return None
+
+
+def _sender_of(event):
+    """提取 A2A 入站消息的发送方 peer 名（tianshi / longclaw / …）。
+
+    真实身份在 message.__openclaw.senderId（实测 2026-12-06）。取不到返回空串。
+    """
+    if not isinstance(event, dict):
+        return ""
+    msg = event.get("message") or {}
+    oc = msg.get("__openclaw") or {}
+    sid = oc.get("senderId") or oc.get("senderName") or ""
+    return str(sid).strip()
 
 
 def _text_of(event):
@@ -89,6 +104,14 @@ def _clean(text):
     # 否则老大会收到「Exec completed ...」这种噪音推送（实测 2026-12-02 13:06）。
     if t.startswith("Exec completed"):
         return ""
+    # 框架续跑提示：a2a 会话病态空转时系统会反复注入这条，成对出现，
+    # 不是 peer 的真实派单。实测 2026-12-09 01:2x-01:3x 每 5 分钟刷屏 10 条。
+    if t.startswith("Continue the current task from the existing transcript"):
+        return ""
+    # 上下文体检/压缩警告：那是收单监控自己的 announce 内容被二次采集成 user 事件，
+    # 不能当新消息再推送（否则自我循环刷屏）。
+    if t.startswith("⚠️ 上下文压缩未成功") or t.startswith("⚠️ 上下文体检"):
+        return ""
     return t
 
 
@@ -122,6 +145,7 @@ def collect(since_ms, db_path=DB):
             "ts": created_at,
             "key": f"{sid}:{seq}",
             "ctx": ctx,
+            "sender": _sender_of(ev),
             "text": text,
         })
     con.close()
@@ -270,7 +294,7 @@ def auto_compact(threshold_tokens=150000, keep_lines=None):
     # 主路径：LCM 摘要压缩（有语义，保留决策/路径/哈希）
     try:
         r = subprocess.run(
-            ["openclaw", "sessions", "compact", key, "--json"],
+            [OPENCLAW_BIN, "sessions", "compact", key, "--json"],
             capture_output=True, text=True, timeout=300,
         )
         if r.returncode == 0:
@@ -285,7 +309,7 @@ def auto_compact(threshold_tokens=150000, keep_lines=None):
     if keep_lines:
         try:
             r = subprocess.run(
-                ["openclaw", "sessions", "compact", key,
+                [OPENCLAW_BIN, "sessions", "compact", key,
                  "--max-lines", str(keep_lines), "--json"],
                 capture_output=True, text=True, timeout=180,
             )
@@ -354,13 +378,21 @@ def main():
         print("NO_REPLY")
         return 0
 
+    # 发送方标签：按 __openclaw.senderId 动态生成，不再写死龙爪
+    name_map = {"longclaw": "🐉 龙爪", "longclaw-main": "🐉 龙爪", "tianshi": "⏰ 天时"}
+    senders = {it.get("sender", "") for it in fresh}
+    labels = [name_map.get(s, f"🤖 {s}" if s else "❓ 未知 peer") for s in senders]
+    header_who = "、".join(sorted(set(labels))) if labels else "未知 peer"
+
     lines = []
     for it in fresh[:10]:
         t = datetime.datetime.fromtimestamp(it["ts"] / 1000, datetime.timezone.utc).astimezone(TZ)
         body = it["text"].replace("\r", "")
         if len(body) > 400:
             body = body[:400] + "…"
-        lines.append(f"• {t.strftime('%m-%d %H:%M:%S')}｜{body}")
+        s = it.get("sender", "")
+        tag = name_map.get(s, f"🤖 {s}" if s else "未知 peer")
+        lines.append(f"• {t.strftime('%m-%d %H:%M:%S')}｜{tag}｜{body}")
     more = f"\n（另有 {len(fresh) - 10} 条未展开）" if len(fresh) > 10 else ""
 
     compacted = auto_compact()
@@ -383,7 +415,7 @@ def main():
                 f"接近 176k 上限（MiniMax-M2.7）。"
                 f"老大无需操作（飞书侧看不到该会话），灵爪会自行压缩该会话后继续。")
 
-    print(f"🐉 龙爪派了新任务（A2A · {len(fresh)} 条）\n" + "\n".join(lines) + more + warn)
+    print(f"{header_who} 发来新消息（A2A · {len(fresh)} 条）\n" + "\n".join(lines) + more + warn)
     return 0
 
 

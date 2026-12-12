@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""v1.5 漏斗选股（Phase A4：初始候选池 + 观察池）
+"""v1.6 漏斗选股（Phase A4：初始候选池 + 观察池）
 
-严格按 `a_stock_plan/strategy/选股买入方法论_合并终稿_v1.5_LOCK_20261128.md` §1.2 漏斗阈值执行，
+按 `a_stock_plan/strategy/选股买入方法论_合并终稿_v1.6_LOCK_20261129.md` §1.2 漏斗阈值执行。
+注：v1.6 最小对齐版——阈值已对齐，形态判定/财务硬过滤的深度实现仍见 TODO 与交付说明。
 不做任何超出规格的放宽。输出：
   - 候选池（score ≥ 60，最多 20 只）
   - 观察池（60 ≤ score < 70，最多 8 只）
@@ -27,7 +28,7 @@ from tushare_client import get_client
 WORKSPACE = "/vol2/YDL/.openclaw/workspace"
 
 # ============================================================
-# v1.5 §1.2 漏斗阈值（唯一真源，勿私自改动）
+# v1.6 §1.2 漏斗阈值（唯一真源，勿私自改动）
 # ============================================================
 SCORE_PASS = 60          # score_pass
 SCORE_POOL = 70          # score_pool
@@ -48,8 +49,17 @@ AR_TO_REV_MAX = 0.40
 
 PRICE_MIN, PRICE_MAX = 5, 100
 PRICE_PREFER_LOW, PRICE_PREFER_HIGH = 20, 80
-ONE_LOT_CAP_YUAN = 10000
 TURNOVER_RATE_MIN = 0.02
+
+# v1.6：废除 1 万绝对硬编码，一手金额上限 = 单票上限 = 30%×总资金
+def _one_lot_cap_yuan():
+    try:
+        pos = json.load(open(f"{WORKSPACE}/a_stock_plan/simulated/positions.json"))
+        return float(pos.get("capital", pos.get("total_asset", 33333))) * 0.30
+    except Exception:
+        return 10000.0
+ONE_LOT_CAP_YUAN = _one_lot_cap_yuan()
+SINGLE_STOCK_CAP = 0.30
 
 VAL_PERCENTILE_YEARS = 3
 VAL_PERCENTILE_MAX = 0.50
@@ -134,10 +144,27 @@ def main():
     log(f"剔除北交所后 {len(sb)} 只")
 
     # ---------- 第2环：行情/换手/估值 ----------
-    db = cli._to_df(cli._request("daily_basic", {"trade_date": trade_date}))
+    # daily_basic（估值/换手）盘中当日未生成会返回 503，自动回退到最近可用交易日。
+    # 这是系统此前静默失败的根因：默认取 cal[-1]=今天，当日估值数据尚未落地即崩溃。
+    db = None
+    db_date = None
+    candidates_dates = [args.date] if args.date else list(reversed(cal))
+    for d in candidates_dates:
+        try:
+            _r = cli._request("daily_basic", {"trade_date": d})
+        except Exception:
+            continue
+        if isinstance(_r, dict) and _r.get("code") == 0:
+            _df = cli._to_df(_r)
+            if _df is not None and len(_df):
+                db, db_date = _df, d
+                break
     if db is None or len(db) == 0:
-        print("❌ daily_basic 无数据")
+        print("❌ daily_basic 无数据（已尝试最近交易日）")
         return 1
+    if db_date != trade_date:
+        log(f"⚠️ 估值数据当日({trade_date})未生成，回退到最近可用交易日 {db_date}")
+        trade_date = db_date  # 保证 daily 与估值口径一致
     db["symbol"] = db["ts_code"].str.split(".").str[0]
 
     dl = cli.daily(trade_date=trade_date)
@@ -157,8 +184,8 @@ def main():
         merged = merged.head(args.limit)
 
     # 20 日均成交额（亿）
-    hist_dates = cal[max(0, cal.index(trade_date) - 20):cal.index(trade_date) + 1]
-    amt_sum, amt_cnt = {}, {}
+    hist_dates = cal[max(0, cal.index(trade_date) - 25):cal.index(trade_date) + 1]
+    amt_sum, amt_cnt, close_hist, vol_hist = {}, {}, {}, {}
     for d in hist_dates:
         try:
             h = cli.daily(trade_date=d)
@@ -166,10 +193,14 @@ def main():
             continue
         if h is None or len(h) == 0:
             continue
-        for sym, a in zip(h["ts_code"].str.split(".").str[0], h["amount"]):
+        vols = h["vol"] if "vol" in h.columns else [0] * len(h)
+        for sym, a, c, v in zip(h["ts_code"].str.split(".").str[0], h["amount"], h["close"], vols):
             amt_sum[sym] = amt_sum.get(sym, 0.0) + _f(a, 0.0)
             amt_cnt[sym] = amt_cnt.get(sym, 0) + 1
-    log(f"20 日均成交额计算完成，覆盖 {len(amt_sum)} 只")
+            # 顺便收集收盘价/成交量序列（升序，末尾为最新）——用于趋势打分与量比，零额外请求
+            close_hist.setdefault(sym, []).append(_f(c, 0.0))
+            vol_hist.setdefault(sym, []).append(_f(v, 0.0))
+    log(f"20 日均成交额计算完成，覆盖 {len(amt_sum)} 只；收盘价序列覆盖 {len(close_hist)} 只")
 
     # ---------- 第3环：K线（形态判定用） ----------
     def kline(symbol, n=60):
@@ -258,6 +289,11 @@ def main():
             sc += 6
             detail["当日上涨"] = 6
         vr = _f(r["volume_ratio"], 0.0)
+        # daily_basic 的 volume_ratio 普遍为空→用当日量/5日均量自算量比（复用已拉取的 vol_hist）
+        if vr <= 0:
+            vh = vol_hist.get(sym, [])
+            if len(vh) >= 6 and vh[-6] > 0:
+                vr = vh[-1] / (sum(vh[-6:-1]) / 5)
         if vr >= 1.5:
             sc += 10
             detail["量比>=1.5"] = 10
@@ -292,12 +328,40 @@ def main():
         if r.get("industry") and str(r["industry"]) not in ("", "None"):
             sc += 6
             detail["有行业分类"] = 6
-        # 一手金额
+        # v1.6 机械过滤：一手金额 > 单票上限（30%×总资金）直接跳过
+        if close * 100 > ONE_LOT_CAP_YUAN:
+            stats.setdefault("一手金额超单票上限", 0)
+            stats["一手金额超单票上限"] += 1
+            continue
         if close * 100 <= ONE_LOT_CAP_YUAN:
             sc += 8
-            detail["一手<=1万"] = 8
+            detail["一手<=单票上限"] = 8
 
-        # 财务加分（取不到不扣分，只是不加分）
+        # ===== v1.6 趋势分（A方案：把不可得的财务16分重新分配到趋势/技术面）=====
+        # 数据来自上面 20/25 日循环已拉取的 close_hist，无额外请求。
+        # 这填补了原 kline() 空壳（return []）导致的趋势维度缺失。
+        ch = close_hist.get(sym, [])
+        if len(ch) >= 20:
+            ma5 = sum(ch[-5:]) / 5
+            ma10 = sum(ch[-10:]) / 10
+            ma20 = sum(ch[-20:]) / 20
+            ma20_prev = sum(ch[-25:-5]) / max(1, len(ch[-25:-5]))
+            if close > ma20:
+                sc += 8
+                detail["站上MA20"] = 8
+            if ma5 > ma10 > ma20:
+                sc += 8
+                detail["多头排列MA5>10>20"] = 8
+            if ma20_prev > 0 and ma20 > ma20_prev:
+                sc += 6
+                detail["MA20斜率向上"] = 6
+        elif len(ch) >= 10:
+            ma10 = sum(ch[-10:]) / 10
+            if close > ma10:
+                sc += 6
+                detail["站上MA10"] = 6
+
+        # 财务加分（取不到不扣分，只是不加分；单只可得时作为额外bonus）
         f = fin_map.get(r["ts_code"], {})
         if f:
             if f.get("roe", 0) >= ROE_MIN:

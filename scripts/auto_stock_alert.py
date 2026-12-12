@@ -80,7 +80,10 @@ from feishu_notify import FEISHU_BOT_URL as _FEISHU_URL
 
 
 # 需要跳过的品种（已清仓/不再监控）
-SKIP_CODES = {'588080', '512480', '515980', '603876'}
+# 2026-12-10 13:28 老大要求：512690 酒ETF 为「不减仓不加仓」的防御底仓，
+# 止损已按 v1.6 上移至 0.44 并锁定，不需要每轮重复发移动止损/持仓预警。
+# 加入 SKIP_CODES 后持仓检查循环直接跳过，不再产生任何持仓类飞书预警。
+SKIP_CODES = {'588080', '512480', '515980', '603876', '512690'}
 
 # 持仓表（默认持仓，从交易台账同步）
 FALLBACK_POSITIONS = {
@@ -188,14 +191,20 @@ def _state_path():
 
 def load_position_state():
     p = _state_path()
+    empty = {'take_done': {}, 'profit_taking_done': {}, 'recovery_done': {},
+             'stop_done': {}, 'market_alert_done': {}}
     if not os.path.exists(p):
-        return {'take_done': {}, 'profit_taking_done': {}, 'recovery_done': {}}
+        return empty
     try:
         with open(p, 'r', encoding='utf-8') as f:
-            return json.load(f)
+            state = json.load(f)
+        # 兼容旧 state 文件：补齐新增的锁字段
+        state.setdefault('stop_done', {})
+        state.setdefault('market_alert_done', {})
+        return state
     except Exception as e:
         log_msg(f"⚠️ 读 position_state.json 失败: {e}，用空状态")
-        return {'take_done': {}, 'profit_taking_done': {}, 'recovery_done': {}}
+        return empty
 
 def save_position_state(state):
     p = _state_path()
@@ -225,7 +234,10 @@ def get_realtime(codes):
     for code in codes:
         try:
             # 优先用 market 前缀
-            if code.startswith(('5', '6', '7')) or code in INDEX_CODES:
+            # 2026-12-10 13:29 修复：原逻辑把 INDEX_CODES 全部当 sh，但 399001/399006
+            # 是深市指数，sh399001 返回 v_pv_none_match 空数据 → parts[3] 越界报错。
+            # 改为按代码首位判市场：6/5/7 及 0 开头(上证/沪深300/科创50)走 sh；3 开头(深成指/创业板指)走 sz。
+            if code.startswith(('0', '5', '6', '7')):
                 market = 'sh'
             else:
                 market = 'sz'
@@ -594,9 +606,17 @@ def check(positions):
         change_pct = results[code]['change_pct']
         
         # 检查止损（已持仓部分）
+        # 2026-12-10 14:16 修复：破止损=计划已作废，发一次锁一次，不再每轮刷屏。
+        # 516010 游戏ETF 7-24 已清仓，此"建仓计划取消"属过时僵尸预警，首次触发后即永久静默。
         stop = plan.get('stop')
-        if stop and price <= stop:
+        stop_key = code
+        if stop and price <= stop and not state['stop_done'].get(stop_key):
             alerts.append(f"🚨{plan['name']} 破止损！现价{price} ≤ 止损{stop:.2f}，建仓计划取消")
+            state['stop_done'][stop_key] = {
+                'triggered_date': datetime.now().strftime('%Y-%m-%d'),
+                'triggered_price': price,
+                'note': '计划已取消/已作废，不再重复预警'
+            }
         
         # 检查建仓档位
         for level in plan['levels']:
@@ -698,10 +718,18 @@ def check(positions):
         hs300_price = hs300['price']
         hs300_pct = hs300['change_pct']
         
+        # 2026-12-10 14:16 修复：大盘长期在4500下方属常态，每5分钟刷屏无意义，
+        # 改为一次性锁（当日首次触发告知一次，同日不再重复）。
+        today = datetime.now().strftime('%Y-%m-%d')
         if hs300_price <= 4500:
-            alerts.append(f"⚠️【大盘联动】沪深300破4500！现价{hs300_price}，金融科技ETF风险加大")
+            if state['market_alert_done'].get('hs300_4500') != today:
+                alerts.append(f"⚠️【大盘联动】沪深300破4500！现价{hs300_price}，金融科技ETF风险加大")
+                state['market_alert_done']['hs300_4500'] = today
         elif hs300_pct <= -2:
-            alerts.append(f"⚠️【大盘联动】沪深300急跌{hs300_pct:.2f}%，金融科技ETF可能跟随补跌")
+            key = f"hs300_drop_{today}"
+            if not state['market_alert_done'].get(key):
+                alerts.append(f"⚠️【大盘联动】沪深300急跌{hs300_pct:.2f}%，金融科技ETF可能跟随补跌")
+                state['market_alert_done'][key] = True
     
     # 金融科技ETF vs 大盘联动比对
     if '159299' in results and hs300:
