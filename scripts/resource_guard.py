@@ -5,6 +5,10 @@ resource_guard.py — NAS 资源保护守护程序（用户级，无需 root）
 目的：load / 内存冲高时提前预警 + 软降级，避免宿主机被拖垮。
 设计原则（保守、可回滚）：
   * 默认绝不杀进程（KILL_ENABLED=False），root 进程本来也碰不了。
+  * 066: KILL_ENABLED 可由环境变量 RESOURCE_GUARD_KILL=1 打开；开时按五条判定
+        （四杀一告警）杀非白名单 python3：杀线 available<8% / 单进程 RSS>4.5GiB /
+        cmdline 同时含 --start 20160101 与 --end 20231231 的八年一次跑 /
+        swap已用>1GiB 且 available<25%；告警线 swap 使用率>70% 只告警不动手。
   * 只操作当前 UID 拥有的进程；白名单进程永不降级。
   * 迟滞(hysteresis)：连续多次超标才升级，避免瞬时尖峰误触发。
   * 告警限流：同类告警 5 分钟内最多一次。
@@ -46,7 +50,13 @@ SWAP_WARN = 70.0              # swap 已用百分比
 ALERT_COOLDOWN = 300          # 同类告警冷却（秒）
 RENICE_ENABLED = True
 RENICE_DELTA = 10             # nice 增量（只降优先级，安全）
-KILL_ENABLED = False          # 默认绝不杀进程
+# 066: 可选强制档。环境变量 RESOURCE_GUARD_KILL=1 时才生效（默认关，开时生效）
+KILL_ENABLED = os.environ.get('RESOURCE_GUARD_KILL', '').strip().lower() in ('1', 'true', 'yes', 'on')
+KILL_AVAIL_PCT = 8.0          # 触发线1: available < 8%
+KILL_RSS_GIB = 4.5            # 触发线2: 单进程 RSS > 4.5 GiB（依据: 单年全市场峰值实测 3.60 GiB，留 0.9 GiB 余量，不误杀正经回测）
+KILL_SWAP_GIB = 1.0           # 触发线3: swap 已用 > 1 GiB（仅在 available < 25% 时计入；swap 冷页常驻是常态，不能单独当杀线）
+KILL_SWAP_GATE_PCT = 25.0     # 触发线3 的闸门: available < 25% 才把 swap 线计入
+KILL_TERM_WAIT = 10           # SIGTERM 后等待秒数，未退则 SIGKILL
 CLEAN_PYCACHE = True          # 清理 __pycache__（完全可再生）
 
 # 白名单 comm（这些绝不 renice）：openclaw/网关/通道/媒体服务/守护自身
@@ -99,8 +109,10 @@ def read_metrics():
         m['mem_avail_pct'] = round(avail / total * 100, 1) if total else 100.0
         m['swap_used_pct'] = round((sw_total - sw_free) / sw_total * 100, 1) if sw_total else 0.0
         m['mem_avail_mb'] = int(avail / 1024)
+        m['swap_used_mb'] = int((sw_total - sw_free) / 1024) if sw_total else 0
     except Exception:
         m['mem_avail_pct'], m['swap_used_pct'], m['mem_avail_mb'] = 100.0, 0.0, 0
+        m['swap_used_mb'] = 0
     m['load_norm'] = round(m['load1'] / CORES, 2)
     return m
 
@@ -300,6 +312,111 @@ def on_level_enter(lv, m):
             log('KILL_ENABLED=true 但守护程序默认不执行杀进程；请人工介入')
 
 
+def _proc_rss_kb(pid):
+    """读 /proc/<pid>/status 的 VmRSS（kB）；读不到返回 0。"""
+    try:
+        for line in open(f'/proc/{pid}/status'):
+            if line.startswith('VmRSS:'):
+                return int(line.split()[1])
+    except Exception:
+        pass
+    return 0
+
+
+def scan_python_procs():
+    """列当前 UID 的 python 进程（含 RSS），跳过自身与白名单。"""
+    out = []
+    for name in os.listdir('/proc'):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == MY_PID:
+            continue
+        try:
+            comm = open(f'/proc/{pid}/comm').read().strip()
+            if comm not in ('python3', 'python') or comm in WHITELIST_COMMS:
+                continue
+            try:
+                uid = int(open(f'/proc/{pid}/status').read().split('Uid:')[1].split()[0])
+            except Exception:
+                continue
+            if uid != MY_UID:
+                continue
+            cmdline = open(f'/proc/{pid}/cmdline', 'rb').read().decode('utf-8', 'ignore').replace('\x00', ' ').strip()
+            if any(k in cmdline for k in WHITELIST_CMDLINE):
+                continue
+            out.append({'pid': pid, 'comm': comm, 'rss_kb': _proc_rss_kb(pid),
+                        'cmdline': cmdline[:200]})
+        except (FileNotFoundError, ProcessLookupError, PermissionError, ValueError, IndexError):
+            continue
+    out.sort(key=lambda p: -p['rss_kb'])
+    return out
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _kill_python_proc(p, m, trigger):
+    """066: 先 SIGTERM，等 KILL_TERM_WAIT 秒未退再 SIGKILL。日志写 PID/RSS/available/触发线。"""
+    pid = p['pid']
+    rss_gib = round(p['rss_kb'] / 1024 / 1024, 2)
+    log(f"KILL[{trigger}] pid={pid} comm={p['comm']} rss={rss_gib}GiB "
+        f"avail={m['mem_avail_pct']}%({m['mem_avail_mb']}MB) "
+        f"swap_used={m.get('swap_used_mb', 0)}MB")
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        log(f"KILL[{trigger}] pid={pid} SIGTERM 无权限，跳过")
+        return
+    for _ in range(KILL_TERM_WAIT):
+        time.sleep(1)
+        if not _pid_alive(pid):
+            log(f"KILL[{trigger}] pid={pid} 已退出(SIGTERM)")
+            return
+    try:
+        os.kill(pid, signal.SIGKILL)
+        log(f"KILL[{trigger}] pid={pid} SIGTERM 后 {KILL_TERM_WAIT}s 未退 -> 已发 SIGKILL")
+    except ProcessLookupError:
+        log(f"KILL[{trigger}] pid={pid} 在 SIGKILL 前已退出")
+    except PermissionError:
+        log(f"KILL[{trigger}] pid={pid} SIGKILL 无权限")
+
+
+def enforce_kill(m):
+    """066: 可选强制档。KILL_ENABLED 默认 False（环境变量 RESOURCE_GUARD_KILL=1 开）。
+    五条判定（四杀一告警）任一即动手：杀线 available < 8% / 单进程 RSS > 4.5 GiB /
+    cmdline 同时含 --start 20160101 与 --end 20231231（八年一次跑） /
+    swap 已用 > 1 GiB 且 available < 25%（swap 线带闸门，裁定 B）；告警线 swap>70% 只告警。"""
+    if not KILL_ENABLED:
+        return
+    procs = scan_python_procs()
+    if not procs:
+        return
+    for p in procs:
+        if '--start 20160101' in p['cmdline'] and '--end 20231231' in p['cmdline']:
+            _kill_python_proc(p, m, 'full-range')
+            return
+    for p in procs:
+        if p['rss_kb'] / 1024 / 1024 > KILL_RSS_GIB:
+            _kill_python_proc(p, m, 'rss>%sGiB' % KILL_RSS_GIB)
+            return
+    if m['mem_avail_pct'] < KILL_AVAIL_PCT:
+        _kill_python_proc(procs[0], m, 'avail<8%')
+        return
+    if m['mem_avail_pct'] < KILL_SWAP_GATE_PCT and m.get('swap_used_mb', 0) > KILL_SWAP_GIB * 1024:
+        _kill_python_proc(procs[0], m, 'swap>1GiB&avail<25%')
+        return
+
+
 def selftest():
     print('=== resource_guard 自检 ===')
     print(f'核数={CORES} 阈值 load(倍)={LOAD_WARN//CORES}/{LOAD_PROTECT//CORES}/{LOAD_CRIT//CORES} '
@@ -348,6 +465,7 @@ def main():
         try:
             m = read_metrics()
             step(m)
+            enforce_kill(m)
         except Exception as e:
             log('采样异常: ' + repr(e))
         # 分段 sleep 以便响应信号

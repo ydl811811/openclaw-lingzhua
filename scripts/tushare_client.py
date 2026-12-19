@@ -42,6 +42,18 @@ from functools import wraps
 import requests
 import pandas as pd
 
+# T-20261216-05 holdout 入口硬校验：统一守卫（单一源在 a_stock_plan/scripts）。
+_GUARD_DIR = "/vol2/YDL/.openclaw/workspace/a_stock_plan/scripts"
+if _GUARD_DIR not in __import__("sys").path:
+    __import__("sys").path.insert(0, _GUARD_DIR)
+try:
+    from holdout_signal_guard import guard_cache_rows, HoldoutViolation
+except ImportError:
+    guard_cache_rows = None  # 守卫缺失则跳过（不应发生，日志可查）
+
+    class HoldoutViolation(Exception):
+        pass
+
 # ============== 配置 ==============
 BASE_URL = "https://ai-tool.indevs.in/tushare/pro"
 # Key 池（老大 2026-08-17 给的两个 key，旧的 huanghanchi 已失效）
@@ -105,8 +117,13 @@ def cache(ttl_seconds: int = 3600):
                     try:
                         with open(cache_path, "r", encoding="utf-8") as f:
                             cached = json.load(f)
+                        # 裁决-044：缓存含 >=20241202 行仅打印警告，数据原样返回（不再拒绝/剥离）。
+                        if guard_cache_rows is not None:
+                            guard_cache_rows(cached, api=func.__name__)
                         return pd.DataFrame(cached)
-                    except Exception:
+                    except Exception as e:
+                        if type(e).__name__ == "HoldoutViolation":
+                            raise  # 保留兼容：若守卫版本旧仍抛错，则不吞掉
                         pass  # 缓存损坏就走实际请求
 
             # 实际调用
@@ -124,8 +141,16 @@ def cache(ttl_seconds: int = 3600):
                         cache_path.unlink()
                     log.warning(f"{func.__name__} 返回空结果，不写缓存（避免失败伪装成无数据）")
                 else:
-                    with open(cache_path, "w", encoding="utf-8") as f:
-                        json.dump(records, f, ensure_ascii=False, default=str)
+                    # 裁决-044：结果含 >=20241202 行照常落盘（解封）；守卫只警告不改数据。
+                    try:
+                        if guard_cache_rows is not None:
+                            guard_cache_rows(records, api=func.__name__)
+                    except HoldoutViolation as ge:
+                        log.warning(f"{func.__name__} 结果含 holdout 行，拒绝写缓存: {ge}")
+                        records = []  # 不落盘
+                    if records:
+                        with open(cache_path, "w", encoding="utf-8") as f:
+                            json.dump(records, f, ensure_ascii=False, default=str)
             except Exception as e:
                 log.warning(f"缓存写入失败: {e}")
 

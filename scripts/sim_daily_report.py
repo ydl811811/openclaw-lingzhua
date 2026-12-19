@@ -162,7 +162,7 @@ def main():
     # ---------- 生成日报（300 字内） ----------
     L = []
     L.append(f"# 模拟盘日报 {date_str} · {SPEC_VERSION}")
-    L.append("")
+    L.append('- 数据区间与类别：回放/研究区间 2024-12-02 → 2026-12-16（标「回放，非前向验证」，不可作放行依据）；2026-12-18 起每日实跑＝前向真样本（唯一可作放行依据）')
     L.append(f"**净值** ¥{total:,.0f}（{(total/capital-1)*100:+.2f}%）｜现金 ¥{cash:,.0f}｜"
              f"回撤 {drawdown:.2f}%｜持仓 {len(positions)} 只")
     L.append("")

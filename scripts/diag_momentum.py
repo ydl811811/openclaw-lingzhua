@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# REF_ 作废：依赖已隔离的旧 0.30 引擎（裁决062 ②，2026-12-20）
 # -*- coding: utf-8 -*-
 """诊断：漏斗追涨池 ∩ 强势确认买点 的交集规模"""
 import sys, os, copy

@@ -52,6 +52,7 @@ Capture what matters. Decisions, context, things to remember. Skip the secrets u
 - Don't run destructive commands without asking.
 - `trash` > `rm` (recoverable beats gone forever)
 - When in doubt, ask.
+- **重启/停止共享服务或常驻进程（gateway、systemd service、他人 host 上的进程）前，先查上面有没有别人未完成的 in-flight 任务；有就先问老大，别自作主张强重启/强停。**（2026-12-14 因擅自强重启龙爪 gateway 中断其未跑完任务被老大纠正）优雅重启被 in-flight 任务挡住时＝停下询问的信号，不是升级成 `--force` 的理由。
 
 ## External vs Internal
 
