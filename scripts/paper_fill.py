@@ -28,7 +28,8 @@ LZ3-①（天时 12-17 复盘三处要改）：台账回填规则由「追加成
   python3 scripts/paper_fill.py --dry           # 只算不写
 """
 import argparse, glob, json, os, sys, time
-from datetime import date
+from datetime import date, timedelta as td
+import shutil
 import hashlib
 
 WS = "/vol2/YDL/.openclaw/workspace"
@@ -39,14 +40,16 @@ PAPER = f"{LIVE}/paper"
 CACHE = f"{WS}/cache_live"
 SHARE = f"{WS}/sharebox"
 SLIP = 0.0005
+_BAK_TS = ""
 
 # C1(c)：登记值放外部文件（自引用悖论：写进脚本本身会改变脚本 sha）。
 # 登记处 = {PAPER}/script_sha_registry.json；改脚本必须同步改登记文件并重跑比对。
 GAP_LIMIT = 0.07                # C1(a)：开盘 > 信号收盘×1.07 不买
-# 裁决061 ③（老大 2026-12-20 拍板）：开盘跳空把单票顶破 12.5% 时**减股**，不是弃单。
-# 风控守的是「单票占总资产 ≤12.5%」这条线，不是「这只票不买」——
+# 裁决061 ③（老大 2026-12-20 拍板）：开盘跳空把单票顶破上限时**减股**，不是弃单。
+# 风控守的是「单票占总资产 ≤ 上限」这条线，不是「这只票不买」——
 # 跳空高开本身就是信号强的表现，一律弃单会系统性丢掉最强的那批票，前向成绩被选择偏差污染。
-SINGLE_STOCK_CAP = 0.125        # 单票占总资产上限（引擎 gate0 SINGLE_STOCK_CAP_RATIO 同值）
+# 裁决110（董事长 12-21 定）：单票上限 12.5% → 30%（15,000 元）；废止 109 的 over_cap，一手≤30% 即等于上限。
+SINGLE_STOCK_CAP = 0.30         # 单票占总资产上限（30%，15,000 元；裁决110）
 
 
 def registered_sha():
@@ -86,11 +89,11 @@ import engine_immutable as E  # noqa: E402  成本口径与引擎同源
 
 
 def cap_reduce_shares(shares, px, equity_before):
-    """裁决061 ③：开盘跳空把单票顶破 12.5% 时的减股计算。
+    """裁决061 ③：开盘跳空把单票顶破上限时的减股计算（上限裁决110 改为 30%）。
 
     规则（钉死，不可改）：
-      若 开盘价(含滑点) × 计划股数 > 12.5% × 成交前总资产，则
-        股数 = floor(0.125 × 成交前总资产 / 成交价 / 100) × 100   # 向下取整到整手
+      若 开盘价(含滑点) × 计划股数 > 30% × 成交前总资产，则
+        股数 = floor(0.30 × 成交前总资产 / 成交价 / 100) × 100   # 向下取整到整手
       减到 0 手才弃单，记 unfilled|跳空破顶不足一手。
 
     返回 (实际股数, 是否减股, 减股前金额, 上限金额)。
@@ -156,6 +159,104 @@ def prev_trading_day(today):
     return cand[-1] if cand else None
 
 
+# ---- T+1 开盘卖出成交段（天时 2026-12-26 裁定；纯新增，buy 分支一行不改）----
+# 费用四数直接读冻结引擎 E.COST / E.stamp_rate（与买入侧 E.cost_buy 同一套参数与取整，无魔法数）：
+#   佣金率 E.COST['comm_rate']=0.00025（万2.5）、最低佣金 E.COST['comm_min']=5.0 元、
+#   过户费 E.COST['transfer_rate']=0.00001（万0.1）、印花税 E.stamp_rate(ex)=0.0005（0.05%，卖出单边）。
+# 算式：commission=max(amt*comm_rate, comm_min)；transfer_fee=amt*transfer_rate；
+#       stamp_tax=amt*stamp_rate(ex)；fee=commission+transfer_fee+stamp_tax。
+def _sell_next_trade_day(d):
+    """只读真交易日历 a_stock_plan/live/data/calendar/trade_days.json（由 141 库 kline 生成）；
+    缺文件或 sig_date 之后无交易日即 abort exit 9 并报天时，绝不退回「下一个工作日」静默兜底。"""
+    cal_fp = f"{WS}/a_stock_plan/live/data/calendar/trade_days.json"
+    try:
+        cal = sorted({str(x) for x in json.load(open(cal_fp, encoding="utf-8"))})
+    except Exception as e:
+        print(f"!! [fill][calendar] 真交易日历缺失/损坏：{cal_fp}（{e}）；abort exit 9，报天时",
+              flush=True)
+        sys.exit(9)
+    later = [x for x in cal if x > str(d)]
+    if not later:
+        print(f"!! [fill][calendar] sig_date={d} 之后无交易日（日历末日={cal[-1] if cal else '空'}）；"
+              f"abort exit 9，报天时", flush=True)
+        sys.exit(9)
+    return later[0]
+
+
+def execute_pending_sells(state, exec_date, names=None):
+    """终止线待卖单：只执行 next_trade_day(sig_date)==exec_date 的，T+1 开盘价×(1−SLIP) 成交。
+    无 bar 标 delayed 留在 pending_sells；同 (exec_date,code,sell) 已在 ledger 则幂等跳过。
+    返回 (sell_ledger_lines, sell_notes, n_executed)。
+    """
+    mkt = load_day(exec_date) or {}
+    led_fp = f"{PAPER}/ledger.csv"
+    led = open(led_fp, encoding="utf-8").read().splitlines() if os.path.isfile(led_fp) else []
+    done = set()
+    for ln in led:
+        parts = ln.split(",")
+        if len(parts) >= 4 and parts[3] == "sell" and parts[0] == exec_date:
+            done.add(parts[1])
+    cr, cm, tr = E.COST["comm_rate"], E.COST["comm_min"], E.COST["transfer_rate"]
+    sr = E.stamp_rate(exec_date)
+    notes, lines, n_done = [], [], 0
+    still = []
+    pos = state.get("positions", [])
+    cash = float(state["cash"])
+    for ps in list(state.get("pending_sells") or []):
+        sd = str(ps.get("sig_date") or ps.get("signal_date", ""))
+        code = ps["code"]
+        if _sell_next_trade_day(sd) != exec_date:
+            still.append(ps)
+            continue
+        if code in done:
+            # 无声卡死防护：ledger 已记卖但 state 持仓未减 → 不得静默清 pending，abort 9
+            _p0 = next((x for x in pos if x["code"] == code), None)
+            _synced = _p0 is None or int(_p0["shares"]) < int(ps.get("qty") or ps.get("shares") or 0)
+            if not _synced:
+                print(f"!! [fill][selfcheck] 卖单写后不一致：{code} ledger已记卖但持仓未减（无声卡死）；"
+                      f"备份 {WS}/logs/backup/fill_state_{_BAK_TS}.json, "
+                      f"{WS}/logs/backup/fill_ledger_{_BAK_TS}.csv", flush=True)
+                sys.exit(9)
+            continue                       # 幂等：同日同码已卖且 state 已同步，移除不重卖
+        bar = mkt.get(code)
+        if not bar or not bar.get("open") or float(bar["open"]) <= 0:
+            ps["delayed"] = True
+            still.append(ps)
+            notes.append(f"{code} 待卖无行情/停牌，顺延（delayed）")
+            continue
+        p = next((x for x in pos if x["code"] == code), None)
+        if p is None or int(p["shares"]) <= 0:
+            continue
+        qty = min(int(ps.get("qty") or ps.get("shares") or 0), int(p["shares"]))
+        if qty <= 0:
+            continue
+        o = float(bar["open"])
+        px = round(o * (1 - SLIP), 4)
+        amt = qty * px
+        commission = max(amt * cr, cm)
+        transfer = amt * tr
+        stamp = amt * sr
+        fee = commission + transfer + stamp
+        cash += amt - fee
+        p["shares"] -= qty
+        note = (f"已成交|终止线卖出|sig_date={sd}→真实开盘{o}×(1-{SLIP*1e4:.0f}bp)"
+                f"|{ps.get('reason','')}|佣金{commission:.4f}+过户{transfer:.4f}+印花{stamp:.4f}")
+        nm = ((names or {}).get(code.split(".")[0]) or {}).get("name", "")
+        parts = [exec_date, code, nm, "sell", str(qty), str(px), str(round(amt, 2)),
+                 str(round(fee, 4)), str(round(cash, 2)), str(bar.get("close") or ""),
+                 "", note.replace(",", ";")]
+        assert len(parts) == len(LEDGER_COLS)
+        lines.append(",".join(parts))
+        notes.append(f"{code} 卖出 {qty}股 @{px}（开盘{o}−{SLIP*1e4:.0f}bp，"
+                     f"{ps.get('reason','')}，费{round(fee,4)}）")
+        done.add(code)
+        n_done += 1
+    state["cash"] = round(cash, 2)
+    state["positions"] = [x for x in pos if int(x["shares"]) > 0]
+    state["pending_sells"] = still
+    return lines, notes, n_done
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--signal", default=None)
@@ -192,14 +293,38 @@ def main():
     st = json.load(open(f"{PAPER}/state.json", encoding="utf-8"))
     names = json.load(open(f"{DATA}/sina_basic.json", encoding="utf-8")) \
         if os.path.exists(f"{DATA}/sina_basic.json") else {}
+    # 纯新增：写前备份 state/ledger，再按 T+1 开盘执行终止线待卖单；
+    # 更新后的 st 由下游既有 cash/pos/equity/state 写路径自动读取，buy 分支一行不改。
+    _bak_ts = time.strftime("%Y%m%d_%H%M%S")
+    global _BAK_TS
+    _BAK_TS = _bak_ts
+    os.makedirs(f"{WS}/logs/backup", exist_ok=True)
+    shutil.copy2(f"{PAPER}/state.json", f"{WS}/logs/backup/fill_state_{_bak_ts}.json")
+    if os.path.isfile(f"{PAPER}/ledger.csv"):
+        shutil.copy2(f"{PAPER}/ledger.csv", f"{WS}/logs/backup/fill_ledger_{_bak_ts}.csv")
+    _sell_lines, _sell_notes, _n_sells = execute_pending_sells(st, ex, names)
+    _sell_exec = [(ln.split(",")[1], int(ln.split(",")[4])) for ln in _sell_lines]
+    _bak_state = json.load(open(f"{WS}/logs/backup/fill_state_{_bak_ts}.json", encoding="utf-8"))
+    _orig_pos = {p["code"]: int(p["shares"]) for p in _bak_state.get("positions", [])}
     cash = float(st["cash"])
     pos = st.get("positions", [])
     held = {p["code"]: p for p in pos}
     # C3：起始净值（按回填前 state 的 last_px 盯市，通常为前一交易日收盘）
     equity_before = round(cash + sum(int(p["shares"]) * float(p["last_px"]) for p in pos), 2)
     rows, notes = [], []
+    notes.extend(_sell_notes)
+    # 终止线统一（老大 2026-12-26）：STOP_A.flag 存在则 A 轨停止新开仓，卖出照常
+    skip_log = []
+    stopline_hit = os.path.isfile(f"{LIVE}/STOP_A.flag")
+    if stopline_hit:
+        print("[stopline] STOP_A.flag 存在，A 轨停止新开仓（卖出照常）", flush=True)
+        for b in plan.get("buy_plan", []):
+            skip_log.append({"code": b["code"], "reason": "stopline_triggered"})
+            rows.append({"code": b["code"], "status": "skip",
+                         "csv": ",".join([ex, b["code"], "", "buy", str(b["shares"])]
+                                         + [""] * 6 + ["skip|stopline_triggered"])})
 
-    for b in plan.get("buy_plan", []):
+    for b in ([] if stopline_hit else plan.get("buy_plan", [])):
         code = b["code"]
         if code in held or any(r.get("code") == code and r.get("status") == "filled" for r in rows):
             notes.append(f"{code} 已在持仓/已回填，跳过（防重复记账）")
@@ -267,7 +392,7 @@ def main():
             cap_note = (f"|减股|计划{plan_shares}股→实际{shares}股"
                         f"|计划仓位{pct_plan*100:.4f}%→实际仓位{pct_act*100:.4f}%"
                         f"|触发价{px:.4f}(开盘{o}含滑点)×{plan_shares}股={round(plan_amt,2)}>"
-                        f"上限{round(cap_amt,2)}(12.5%×{equity_before})")
+                        f"上限{round(cap_amt,2)}(30%×{equity_before})")
         else:
             cap_note = ""
         # LZ3-①：回填改原待成交行，不新增行。
@@ -296,13 +421,25 @@ def main():
             if r.get("status") == "filled":
                 r["fill"]["equity"] = equity
 
+    # 裁决110 可见性（非新闸）：最大单票占比 / 持仓只数 / 前两大合计%
+    _mv = sorted((int(p["shares"]) * float(p["last_px"]) for p in pos), reverse=True)
+    _max_one_w = (_mv[0] / equity * 100) if _mv and equity else 0.0
+    _top2_w = (sum(_mv[:2]) / equity * 100) if _mv and equity else 0.0
+
     rep = [f"# 天时模拟实盘 · 回填 {ex}（执行：灵爪）", "",
            '- 数据区间与类别：回放/研究区间 2024-12-02 → 2026-12-16（标「回放，非前向验证」，不可作放行依据）；2026-12-18 起每日实跑＝前向真样本（唯一可作放行依据）',
            f"- 信号日 {sig} → 执行日 {ex}（真实开盘价 + {SLIP*1e4:.0f}bp 滑点）",
            f"- 成交 {len([r for r in rows if r.get('status') == 'filled'])} 笔，"
            f"跳过/未成交 {len([r for r in rows if r.get('status') in ('unfilled', 'skip')])} 笔",
            f"- 现金 {round(cash,2)}，持仓 {len(pos)} 只，净值 **{equity}**",
+           f"- 最大单票占比 **{_max_one_w:.2f}%**",
+           f"- 持仓只数 {len(pos)}",
+           f"- 前两大合计 **{_top2_w:.2f}%**",
            f"- 起始净值 {equity_before}，当日盈亏 pnl_today **{pnl_today}**（含当日费用）", ""]
+    if skip_log:
+        rep.insert(4, f"- 终止线拦截买入 {len(skip_log)} 笔（stopline_triggered；卖出照常）")
+    if _n_sells:
+        rep.insert(4, f"- 终止线卖出成交 {_n_sells} 笔（T+1 真实开盘×1−5bp，已追加 ledger）")
     for n in notes:
         rep.append(f"- {n}")
     # C3：全部持仓 close_exec（执行日收盘价）逐行披露
@@ -310,10 +447,20 @@ def main():
     for p in pos:
         rep.append(f"- {p['code']} {p['shares']}股 close_exec={p['last_px']} cost={p['cost']} stop={p['stop']}")
 
+    if _sell_exec:
+        rep.append("- 卖出成交价=真实开盘×(1−5bp)；ledger close_exec 填当日收盘价，仅作盯市参考，不得作卖出价对账")
     if a.dry:
         print("\n".join(rep))
         print("--- rows ---")
         print("\n".join(r.get("csv", f"[fill]{r['code']}") for r in rows))
+        _dry_planned = _sell_lines + [r.get("csv", "") for r in rows]
+        _dry_ok = all(
+            any(ln.startswith(f"{ex},{c},") and ",sell," in ln for ln in _dry_planned)
+            and not any(x.get("code") == c for x in (st.get("pending_sells") or []))
+            and (next((int(x["shares"]) for x in pos if x["code"] == c), 0) < _orig_pos.get(c, 0))
+            for c, _ in _sell_exec)
+        print(f"[fill][selfcheck] --dry would-execute {len(_sell_exec)} 笔，自检结构"
+              f"{'可满足' if _dry_ok else '不可满足'}（ledger卖行/pending移除/持仓已减）", flush=True)
         return 0
 
     # LZ3-①：就地改写原待成交行；找不到原行才回退追加并告警。
@@ -369,12 +516,48 @@ def main():
     st["cash"] = round(cash, 2)
     st["positions"] = pos
     st["updated"] = ex
+    st["nav"] = equity
+    if _sell_lines:
+        with open(led_path, "a", encoding="utf-8") as f:
+            f.write("\n".join(_sell_lines) + "\n")
+        print(f"[fill][sell] T+1 开盘卖出成交 {_n_sells} 笔，已追加 ledger", flush=True)
     tmp = f"{PAPER}/state.json.tmp"
     json.dump(st, open(tmp, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     os.replace(tmp, f"{PAPER}/state.json")
     os.makedirs(f"{PAPER}/fills", exist_ok=True)
     open(f"{PAPER}/fills/fill_{ex}.md", "w", encoding="utf-8").write("\n".join(rep))
     os.system(f"cp {PAPER}/fills/fill_{ex}.md {SHARE}/lingzhua_tianshi_天时模拟实盘_回填_{ex}_{time.strftime('%H%M')}.md")
+    # 纯新增：写后自检（防「ledger 已 append、state 未写成」无声卡死）；
+    # 以 fills/sell_<ex>.json 记录本次及此前同日卖单码，重跑亦核验 ledger 行未被删。
+    _sc_path = f"{PAPER}/fills/sell_{ex}.json"
+    _sc_rec = json.load(open(_sc_path, encoding="utf-8")) if os.path.isfile(_sc_path) else {}
+    for c, q in _sell_exec:
+        _sc_rec[c] = {"qty": q, "orig_shares": _orig_pos.get(c, 0)}
+    if _sc_rec:
+        _cur_st = json.load(open(f"{PAPER}/state.json", encoding="utf-8"))
+        _cur_led = open(led_path, encoding="utf-8").read().splitlines()
+        _bad, _ok = [], 0
+        for c, rec in _sc_rec.items():
+            _a = any((ln.split(",")[0] == ex and ln.split(",")[1] == c
+                      and len(ln.split(",")) >= 4 and ln.split(",")[3] == "sell") for ln in _cur_led)
+            _b = not any(x.get("code") == c for x in (_cur_st.get("pending_sells") or []))
+            _p = next((x for x in _cur_st.get("positions", []) if x["code"] == c), None)
+            _c = (_p is None) or (int(_p["shares"]) < int(rec["orig_shares"]))
+            if _a and _b and _c:
+                _ok += 1
+            else:
+                _w = []
+                if not _a: _w.append("ledger缺卖行")
+                if not _b: _w.append("pending_sells仍存该码")
+                if not _c: _w.append("持仓股数未减")
+                _bad.append(f"{c} {'/'.join(_w)}")
+        if _bad:
+            print(f"!! [fill][selfcheck] 卖单写后不一致：{'; '.join(_bad)}", flush=True)
+            print(f"   备份：{WS}/logs/backup/fill_state_{_bak_ts}.json, "
+                  f"{WS}/logs/backup/fill_ledger_{_bak_ts}.csv", flush=True)
+            return 9
+        json.dump(_sc_rec, open(_sc_path, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        print(f"[fill][selfcheck] {_ok}/{len(_sc_rec)} 一致", flush=True)
     print("\n".join(rep), flush=True)
     print("[done] 台账/状态已更新", flush=True)
     return 0

@@ -239,7 +239,34 @@ def main():
         print(f"!! 无计划单 {a.plan}；--verify 可只校验网格", flush=True)
         return 3
     plan = json.load(open(a.plan, encoding="utf-8"))
+    # 硬约束（天时 msg_276a5586e4f9）：exec_price/股数只许从盘前锁定的 cond_plan.json 取；
+    # 文件不存在 → abort（非零），禁止事后补生成。signal 的 buy_plan 只作兜底校验字段来源。
+    cp = f"{COND}/orders/{a.date}/cond_plan.json"
+    if not os.path.exists(cp):
+        print(f"!! 盘前条件单不存在：{cp}；abort（禁止事后补生成触发价/股数）", flush=True)
+        return 8
+    cond = json.load(open(cp, encoding="utf-8"))
+    # 闸（天时 msg_71255ba5a719 c）：重算 signal 文件 sha12，与 cond_plan.signal_sha12 比对，
+    # 不一致就 abort，防「先落单、事后改信号再回放」。
+    sig_fp = cond.get("signal_file") or a.plan
+    if os.path.exists(sig_fp):
+        _nowsha = hashlib.sha256(open(sig_fp, "rb").read()).hexdigest()[:12]
+        if _nowsha != cond.get("signal_sha12"):
+            print(f"!! 信号文件在落单后被改动：现 sha12={_nowsha} ≠ cond_plan.signal_sha12={cond.get('signal_sha12')}；abort", flush=True)
+            return 10
+    locked = {o["code"]: o for o in cond.get("orders", [])}
     buys = plan.get("buy_plan", [])
+    for b in buys:
+        o = locked.get(b["code"])
+        if not o:
+            print(f"!! cond_plan.json 缺 {b['code']} 的盘前锁定单；abort", flush=True)
+            return 8
+        b["exec_price"] = o["exec_price"]     # 触发价只从盘前文件取
+        b["shares"] = o["shares"]             # 股数只从盘前文件取
+        b["ref_price"] = o["ref_price"]
+        b["stop"] = o["stop"]
+    _cph = hashlib.sha256(open(cp, "rb").read()).hexdigest()[:12]
+    print(f"[replay] 盘前锁定 cond_plan.json sha12={_cph} orders={len(locked)}（触发价/股数只读此文件）", flush=True)
     # 支线 state：只读现金起点（未建则用主线 state 的现金作纸面起点，不写主线）
     st_fp = f"{COND}/state.json"
     cash = json.load(open(st_fp, encoding="utf-8"))["cash"] if os.path.exists(st_fp) \
@@ -308,6 +335,13 @@ def main():
                                 "stop_actual": x["stop_actual"], "entry_date": a.date,
                                 "exec_mode": "v3.1触价", "exec_date": a.date})
     st["updated"] = a.date
+    # nav/inception/mode 强制补（天时 msg_28fd43c4caf2 硬要求）：算得出就必须写进去
+    # 收盘价取持仓的 close（裁决057 A11/O-3 已补列），无 close 则退 last_px/cost
+    def _close_of(p):
+        return float(p.get("close") or p.get("last_px") or p.get("cost") or 0)
+    st["nav"] = round(cash + sum(int(p["shares"]) * _close_of(p) for p in st["positions"]), 2)
+    st["inception"] = st.get("inception") or st.get("created") or a.date
+    st["mode"] = st.get("mode") or "v3.1触价（条件单独立纸面支线；裁决034/043）"
     with open(stp, "w", encoding="utf-8") as f:
         json.dump(st, f, ensure_ascii=False, indent=1); f.write("\n")
     print("\n".join(rep), flush=True)

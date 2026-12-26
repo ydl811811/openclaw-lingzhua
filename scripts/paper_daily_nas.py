@@ -56,15 +56,44 @@ def get(url, timeout=20, tries=3):
     return None
 
 
+def _fetch_page(p, retries=4):
+    """取单页宇宙列表。对 HTTP200 空页/非JSON/网络异常都重试（退避）；
+    返回 (rows, ok)：ok=False 表示重试耗尽仍失败（真抖动）。"""
+    url = SINA.format(p=p)
+    for i in range(retries):
+        txt = get(url, timeout=20, tries=1)
+        if txt:
+            try:
+                rows = json.loads(txt)
+                if isinstance(rows, list) and len(rows) > 0:
+                    return rows, True
+                # 空列表：可能真到末页，也可能抖动，交给调用方连续判定；此处先重试
+            except Exception:
+                pass
+        if i < retries - 1:
+            time.sleep(0.8 * (i + 1))
+    try:
+        rows = json.loads(txt) if txt else []
+    except Exception:
+        rows = []
+    return rows, False
+
+
 def fetch_codes():
+    """遍历新浪分页宇宙。单页抖动(空/非JSON)重试；连续 2 页重试耗尽才判定到底，
+    避免一次瞬时抖动把 5000+ 只截断成 130 只（2026-12-22 故障根因）。"""
     out = []
+    empty_streak = 0
     for p in range(1, 91):
-        txt = get(SINA.format(p=p))
-        if not txt:
-            break
-        rows = json.loads(txt)
-        if not rows:
-            break
+        rows, ok = _fetch_page(p)
+        if not ok or not rows:
+            empty_streak += 1
+            print(f"[codes] 页{p} 空/异常(ok={ok},rows={len(rows)}) 连续{empty_streak}", flush=True)
+            if empty_streak >= 2:
+                print(f"[codes] 连续2页无数据，判定宇宙到底(页{p-1}止)，共{len(out)}只", flush=True)
+                break
+            continue
+        empty_streak = 0
         for r in rows:
             sym, name = r.get("symbol", ""), r.get("name", "")
             code = r.get("code", "")
